@@ -87,8 +87,8 @@ test('personalidade-painel isola jeito por perfil e notifica mudança para sincr
     perfil: 'ultron',
     jeito: 'equilibrado',
     tratamento: 'senhor',
-    tratamentos: { ultron: 'senhor', jarvis: 'chefe', visao: 'capitão', edith: 'chefe' },
-    jeitos: { ultron: 'equilibrado', jarvis: 'equilibrado', visao: 'equilibrado', edith: 'equilibrado' },
+    tratamentos: { ultron: 'senhor', jarvis: 'chefe', visao: 'capitão' },
+    jeitos: { ultron: 'equilibrado', jarvis: 'equilibrado', visao: 'equilibrado' },
   };
   const bridge = () => ({
     personalidadeInfo: async () => ({

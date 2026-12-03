@@ -144,6 +144,10 @@ class _ClienteSequencial:
 
 class VozFunctionCallingTests(unittest.TestCase):
     def setUp(self):
+        import personalidade
+        p_perf = patch.object(personalidade, "carregar", return_value={"perfil": "ultron"})
+        p_perf.start()
+        self.addCleanup(p_perf.stop)
         cerebro.esquecer_clientes()
         seguranca.parada.clear()
         voz._parar.clear()

@@ -1,0 +1,367 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "protocolName": "ULTRON_BRIDGE_RPC",
+  "protocolVersion": "2.0.0",
+  "description": "Optional LAN (RFC1918) and Tailscale (100.64.0.0/10 | *.ts.net) WebSocket RPC protocol between autonomous U.L.T.R.O.N. Desktop and U.L.T.R.O.N. Mobile engines. Strictly excludes shared AI prompts, shared tool registries, shared LLM inference pipelines, and air-gapped Vault (plugins/ultron-vault) data.",
+  "invariants": {
+    "cognitiveIndependence": true,
+    "sharedSystemPromptsAllowed": false,
+    "sharedToolRegistriesAllowed": false,
+    "sharedInferencePipelineAllowed": false,
+    "vaultPluginBridgeAllowed": false,
+    "allowedCores": ["ultron", "jarvis", "visao"],
+    "forbiddenCores": ["edith"]
+  },
+  "transport": {
+    "primary": {
+      "scheme": "ws",
+      "tlsOptionalOverTailscale": true,
+      "path": "/ws/mobile/bridge",
+      "allowedNetworks": [
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "fc00::/7"
+      ],
+      "allowedHostSuffixes": [".local", ".ts.net"],
+      "heartbeatIntervalMs": 5000,
+      "heartbeatTimeoutMs": 15000,
+      "maxPayloadBytes": 262144
+    },
+    "legacyHttpFallback": {
+      "poll": "GET /api/mobile/poll?wait_s=20",
+      "command": "POST /api/mobile/command",
+      "result": "POST /api/mobile/result",
+      "killswitch": "POST /killswitch"
+    }
+  },
+  "auth": {
+    "algorithm": "HMAC-SHA256",
+    "signatureFormat": "sha256=<64-hex-lowercase>",
+    "canonicalSigningString": "${timestamp}.${nonce}.${canonicalPayloadJson}",
+    "timestampUnit": "unix_epoch_ms",
+    "maxClockSkewMs": 60000,
+    "nonceFormat": "^[0-9a-fA-F]{32}$",
+    "antiReplayWindowSeconds": 120,
+    "deviceIdRegex": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+    "handshakeHeaders": [
+      "X-Ultron-Device",
+      "X-Ultron-Timestamp",
+      "X-Ultron-Nonce",
+      "X-Ultron-Signature"
+    ]
+  },
+  "envelope": {
+    "type": "object",
+    "required": ["protocol", "type", "id", "method", "device_id", "timestamp", "nonce", "signature", "payload"],
+    "properties": {
+      "protocol": { "type": "string", "const": "ultron-bridge/2.0" },
+      "type": { "type": "string", "enum": ["request", "response", "event", "error"] },
+      "id": { "type": "string", "minLength": 8, "maxLength": 64 },
+      "method": {
+        "type": "string",
+        "enum": [
+          "unlocks_sync",
+          "md_delta_sync",
+          "telemetry_subscribe",
+          "telemetry_sample",
+          "desktop_remote_action",
+          "mobile_island_push",
+          "ping"
+        ]
+      },
+      "device_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+      "timestamp": { "type": "string", "pattern": "^[0-9]{10,16}$" },
+      "nonce": { "type": "string", "pattern": "^[0-9a-fA-F]{32}$" },
+      "signature": { "type": "string", "pattern": "^sha256=[0-9a-fA-F]{64}$" },
+      "ok": { "type": "boolean" },
+      "payload": { "type": "object" },
+      "error": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "string" },
+          "message": { "type": "string" }
+        },
+        "required": ["code", "message"]
+      }
+    }
+  },
+  "methods": {
+    "unlocks_sync": {
+      "direction": "bidirectional",
+      "description": "Synchronizes Synthesis Protocol unlock state across Desktop and Mobile without ever regressing unlocked cores.",
+      "mergeRule": {
+        "type": "logical_or",
+        "jarvis": "local.unlocks.jarvis || remote.unlocks.jarvis",
+        "visao": "local.unlocks.visao || remote.unlocks.visao",
+        "invariant": "if unlocks.visao is true then unlocks.jarvis must be true",
+        "activeProfileResolution": "highest_lastSyncTimestamp_constrained_to_unlocked_cores",
+        "neverOverwriteUnlocks": true
+      },
+      "requestSchema": {
+        "type": "object",
+        "required": ["state"],
+        "properties": {
+          "state": { "$ref": "#/$defs/SynthesisUnlocksState" },
+          "reason": { "type": "string", "enum": ["manual", "startup", "unlock_event", "profile_switch"] }
+        }
+      },
+      "responseSchema": {
+        "type": "object",
+        "required": ["state", "newly_unlocked"],
+        "properties": {
+          "state": { "$ref": "#/$defs/SynthesisUnlocksState" },
+          "newly_unlocked": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["jarvis", "visao"] }
+          }
+        }
+      }
+    },
+    "md_delta_sync": {
+      "direction": "bidirectional",
+      "description": "Delta synchronization of Obsidian Markdown (.md) notes using SHA-256 content hashes. Strictly limited to Obsidian Vault; NEVER accesses plugins/ultron-vault.",
+      "conflictRule": "keep_both_with_device_suffix",
+      "conflictFilenamePattern": "<stem>.conflict-<deviceSuffix>-<timestampMs>.md",
+      "excludedDirectories": [".obsidian", ".trash", ".git", ".beads", "__pycache__", "node_modules"],
+      "maxNoteBytes": 524288,
+      "maxBatchFiles": 100,
+      "requestSchema": {
+        "type": "object",
+        "required": ["phase", "deviceSuffix"],
+        "properties": {
+          "phase": { "type": "string", "enum": ["manifest", "fetch", "push", "ack"] },
+          "deviceSuffix": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,23}$" },
+          "files": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/MdFileDigest" }
+          },
+          "requestedPaths": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^(?!/)(?!.*\\.\\.)[^\\x00]+\\.md$" }
+          },
+          "deltas": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/MdFileDelta" }
+          }
+        }
+      },
+      "responseSchema": {
+        "type": "object",
+        "required": ["phase"],
+        "properties": {
+          "phase": { "type": "string", "enum": ["manifest", "fetch", "push", "ack"] },
+          "missingOnPeer": { "type": "array", "items": { "type": "string" } },
+          "divergentPaths": { "type": "array", "items": { "type": "string" } },
+          "deltas": { "type": "array", "items": { "$ref": "#/$defs/MdFileDelta" } },
+          "conflictsResolved": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["originalPath", "preservedConflictPath", "rule"],
+              "properties": {
+                "originalPath": { "type": "string" },
+                "preservedConflictPath": { "type": "string" },
+                "rule": { "type": "string", "const": "keep_both_with_device_suffix" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "telemetry_subscribe": {
+      "direction": "desktop_to_mobile",
+      "description": "Starts or stops 1Hz on-demand mobile telemetry streaming while Desktop Mobile-Telemetry tab is open. Automatically unsubscribes on tab close, explicit unsubscribe, or WebSocket disconnect.",
+      "cadenceHz": 1,
+      "intervalMs": 1000,
+      "autoUnsubscribeEvents": ["desktop_tab_closed", "ws_disconnect", "heartbeat_timeout"],
+      "requestSchema": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "enum": ["subscribe", "unsubscribe"] },
+          "subscriptionId": { "type": "string", "minLength": 4, "maxLength": 64 },
+          "intervalMs": { "type": "integer", "minimum": 1000, "maximum": 5000, "default": 1000 },
+          "reason": { "type": "string", "enum": ["tab_open", "tab_close", "window_blur", "manual"] }
+        }
+      },
+      "responseSchema": {
+        "type": "object",
+        "required": ["subscribed", "intervalMs"],
+        "properties": {
+          "subscribed": { "type": "boolean" },
+          "subscriptionId": { "type": "string" },
+          "intervalMs": { "type": "integer" }
+        }
+      },
+      "streamEventMethod": "telemetry_sample",
+      "streamEventSchema": { "$ref": "#/$defs/MobileTelemetrySample" }
+    },
+    "desktop_remote_action": {
+      "direction": "bidirectional",
+      "description": "Executes an allowlisted, ActionGate-verified hardware/system action on the peer device. Sensitive actions require local user confirmation (biometric/PIN).",
+      "requestSchema": {
+        "type": "object",
+        "required": ["command_id", "command", "args"],
+        "properties": {
+          "command_id": { "type": "string", "minLength": 4, "maxLength": 64 },
+          "command": { "type": "string", "minLength": 2, "maxLength": 64 },
+          "args": { "type": "object" },
+          "requiresLocalConfirmation": { "type": "boolean", "default": false }
+        }
+      },
+      "responseSchema": {
+        "type": "object",
+        "required": ["command_id", "command", "ok", "status", "message"],
+        "properties": {
+          "command_id": { "type": "string" },
+          "command": { "type": "string" },
+          "ok": { "type": "boolean" },
+          "status": { "type": "string", "enum": ["executed", "denied", "cancelled", "failed", "unsupported"] },
+          "message": { "type": "string" },
+          "data": { "type": "object" }
+        }
+      }
+    },
+    "mobile_island_push": {
+      "direction": "desktop_to_mobile",
+      "description": "Pushes a transient HUD/Smart Island status card or alert from Desktop to Mobile Core (SmartIslandCoreBridge). Never routed to ultron-vault.",
+      "requestSchema": {
+        "type": "object",
+        "required": ["mode", "title", "subtitle", "activeProfileId"],
+        "properties": {
+          "mode": { "type": "string", "enum": ["idle", "listening", "thinking", "speaking", "executing", "alert"] },
+          "title": { "type": "string", "maxLength": 80 },
+          "subtitle": { "type": "string", "maxLength": 160 },
+          "activeProfileId": { "type": "string", "enum": ["ultron", "jarvis", "visao"] },
+          "primaryHex": { "type": "string", "enum": ["#D92332", "#3E8FBF", "#F5A623"] },
+          "sfxEvent": {
+            "type": ["string", "null"],
+            "enum": [
+              null,
+              "wakeDetected",
+              "speechEnd",
+              "ttsStart",
+              "ttsEnd",
+              "actionDone",
+              "modeSwitch",
+              "cardOpen",
+              "cardDismiss",
+              "jarvisTakeover",
+              "visionFusion",
+              "vaultUnlock",
+              "vaultLock",
+              "clipboardSecureCopy"
+            ]
+          },
+          "ttlMs": { "type": "integer", "minimum": 500, "maximum": 30000, "default": 4500 },
+          "priority": { "type": "string", "enum": ["low", "normal", "high"], "default": "normal" }
+        }
+      },
+      "responseSchema": {
+        "type": "object",
+        "required": ["delivered"],
+        "properties": {
+          "delivered": { "type": "boolean" },
+          "suppressedByDiscreetMode": { "type": "boolean" }
+        }
+      }
+    }
+  },
+  "errorCodes": [
+    "lan_client_required",
+    "pairing_not_configured",
+    "missing_auth_headers",
+    "invalid_nonce",
+    "timestamp_expired",
+    "unauthorized_device",
+    "invalid_signature",
+    "nonce_replay",
+    "device_mismatch",
+    "biometric_level_3_required",
+    "command_not_allowlisted",
+    "vault_isolation_violation",
+    "invalid_payload",
+    "internal_error"
+  ],
+  "$defs": {
+    "SynthesisUnlocksState": {
+      "type": "object",
+      "required": ["activeProfile", "unlocks", "lastSyncTimestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "activeProfile": { "type": "string", "enum": ["ultron", "jarvis", "visao"] },
+        "unlocks": {
+          "type": "object",
+          "required": ["jarvis", "visao"],
+          "additionalProperties": false,
+          "properties": {
+            "jarvis": { "type": "boolean" },
+            "visao": { "type": "boolean" }
+          }
+        },
+        "lastSyncTimestamp": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "MdFileDigest": {
+      "type": "object",
+      "required": ["relativePath", "sha256", "sizeBytes", "modifiedAtMs"],
+      "properties": {
+        "relativePath": { "type": "string", "pattern": "^(?!/)(?!.*\\.\\.)[^\\x00]+\\.md$" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sizeBytes": { "type": "integer", "minimum": 0, "maximum": 524288 },
+        "modifiedAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "MdFileDelta": {
+      "type": "object",
+      "required": ["relativePath", "sha256", "modifiedAtMs", "contentUtf8"],
+      "properties": {
+        "relativePath": { "type": "string", "pattern": "^(?!/)(?!.*\\.\\.)[^\\x00]+\\.md$" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "baseSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "modifiedAtMs": { "type": "integer", "minimum": 0 },
+        "contentUtf8": { "type": "string", "maxLength": 524288 }
+      }
+    },
+    "MobileTelemetrySample": {
+      "type": "object",
+      "required": [
+        "subscriptionId",
+        "sampledAtMs",
+        "batteryLevel",
+        "isCharging",
+        "ramUsedMb",
+        "ramTotalMb",
+        "ramFreeMb",
+        "wifiConnected",
+        "cellularConnected",
+        "activeProfile",
+        "discreetMode"
+      ],
+      "properties": {
+        "subscriptionId": { "type": "string" },
+        "sampledAtMs": { "type": "integer", "minimum": 0 },
+        "batteryLevel": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "isCharging": { "type": "boolean" },
+        "batteryTempC": { "type": ["number", "null"] },
+        "ramUsedMb": { "type": "integer", "minimum": 0 },
+        "ramTotalMb": { "type": "integer", "minimum": 0 },
+        "ramFreeMb": { "type": "integer", "minimum": 0 },
+        "cpuLoadPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "wifiConnected": { "type": "boolean" },
+        "cellularConnected": { "type": "boolean" },
+        "networkType": { "type": "string", "enum": ["wifi", "cellular", "tailscale", "offline"] },
+        "torchOn": { "type": "boolean" },
+        "volumePercent": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "ringerMode": { "type": "string", "enum": ["normal", "vibrate", "silent"] },
+        "activeProfile": { "type": "string", "enum": ["ultron", "jarvis", "visao"] },
+        "discreetMode": { "type": "boolean" },
+        "uptimeMs": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

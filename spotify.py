@@ -83,6 +83,143 @@ def buscar(consulta: str) -> dict:
     }
 
 
+def listar_dispositivos() -> list[dict]:
+    """Lista dispositivos disponíveis no Spotify Connect."""
+    status, corpo = _pedir("GET", "/me/player/devices")
+    if status != 200:
+        return []
+    saida = []
+    for d in corpo.get("devices") or []:
+        if not isinstance(d, dict) or not d.get("id"):
+            continue
+        saida.append({
+            "id": str(d.get("id") or ""),
+            "name": str(d.get("name") or ""),
+            "type": str(d.get("type") or ""),
+            "is_active": bool(d.get("is_active")),
+            "volume_percent": d.get("volume_percent"),
+        })
+    return saida
+
+
+def transferir_reproducao(alvo: str = "", tocar_agora: bool = True) -> dict:
+    """Transfere a reprodução do Spotify Connect para o dispositivo especificado."""
+    dispositivos = listar_dispositivos()
+    if not dispositivos:
+        return {
+            "ok": False,
+            "device_id": "",
+            "device_name": "",
+            "device_type": "",
+            "status_code": 404,
+            "message": "Nenhum dispositivo Spotify Connect ativo encontrado.",
+        }
+
+    bruto = str(alvo or "").strip()
+    norm = _normalizar_busca(bruto)
+    tipo_map = {
+        "pc": "Computer",
+        "computador": "Computer",
+        "desktop": "Computer",
+        "computer": "Computer",
+        "celular": "Smartphone",
+        "mobile": "Smartphone",
+        "telefone": "Smartphone",
+        "smartphone": "Smartphone",
+        "speaker": "Speaker",
+        "caixa": "Speaker",
+    }
+    escolhido = None
+    if bruto:
+        for d in dispositivos:
+            if d["id"] == bruto or _normalizar_busca(d["name"]) == norm:
+                escolhido = d
+                break
+        if escolhido is None and norm in tipo_map:
+            alvo_tipo = tipo_map[norm]
+            escolhido = next((d for d in dispositivos if d["type"] == alvo_tipo), None)
+        if escolhido is None:
+            escolhido = next(
+                (d for d in dispositivos if norm and norm in _normalizar_busca(d["name"])),
+                None,
+            )
+    if escolhido is None and not bruto:
+        escolhido = next((d for d in dispositivos if d["type"] == "Computer"), dispositivos[0])
+    if escolhido is None:
+        return {
+            "ok": False,
+            "device_id": "",
+            "device_name": "",
+            "device_type": "",
+            "status_code": 404,
+            "message": f"Dispositivo Spotify '{bruto}' não encontrado.",
+        }
+
+    status, _ = _pedir(
+        "PUT",
+        "/me/player",
+        json={"device_ids": [escolhido["id"]], "play": bool(tocar_agora)},
+    )
+    ok = status in (200, 202, 204)
+    return {
+        "ok": ok,
+        "device_id": escolhido["id"],
+        "device_name": escolhido["name"],
+        "device_type": escolhido["type"],
+        "status_code": status,
+        "message": (
+            f"Reprodução transferida para {escolhido['name']}."
+            if ok
+            else f"Falha ao transferir reprodução para {escolhido['name']} (HTTP {status})."
+        ),
+    }
+
+
+def tocar_playlist(alvo: str) -> dict:
+    """Inicia reprodução de uma playlist do usuário por nome, ID ou URI."""
+    bruto = str(alvo or "").strip()
+    if not bruto:
+        return {"ok": False, "playlist": "", "uri": "", "message": "Informe a playlist."}
+    if bruto.startswith("spotify:playlist:"):
+        uri = bruto
+        nome = bruto
+    else:
+        playlists = minhas_playlists()
+        escolhida = _escolher_playlist(playlists, bruto)
+        if not escolhida:
+            return {
+                "ok": False,
+                "playlist": "",
+                "uri": "",
+                "message": f"Playlist {bruto!r} não encontrada no Spotify.",
+            }
+        uri = str(escolhida.get("uri") or "")
+        nome = str(escolhida.get("nome") or bruto)
+
+    status, _ = _pedir("PUT", "/me/player/play", json={"context_uri": uri})
+    if status == 404:
+        ids = [d["id"] for d in _dispositivos_ordenados()]
+        if ids:
+            status, _ = _pedir(
+                "PUT",
+                "/me/player/play",
+                json={"context_uri": uri},
+                params={"device_id": ids[0]},
+            )
+    ok = status in (200, 204)
+    return {
+        "ok": ok,
+        "playlist": nome,
+        "uri": uri,
+        "status_code": status,
+        "message": (
+            f"Tocando playlist {nome} no Spotify."
+            if ok
+            else f"Não consegui iniciar a playlist {nome} (HTTP {status})."
+        ),
+    }
+
+
 def _dispositivos_ordenados() -> list[dict]:
     """Lista dispositivos ordenados com prioridade para ativo e computador local."""
     _, dispositivos = _pedir("GET", "/me/player/devices")

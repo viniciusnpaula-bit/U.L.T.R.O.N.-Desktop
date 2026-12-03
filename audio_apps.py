@@ -465,6 +465,37 @@ def _processo_aberto_sem_audio(aplicativo: str) -> str:
     return ""
 
 
+def listar_volumes_apps_dados(provedor=_sessoes_wasapi) -> dict:
+    """Retorna estrutura serializável com sessões de áudio e seus volumes por aplicativo."""
+    try:
+        with provedor() as sessoes:
+            relevantes = [s for s in sessoes if not s.sistema] or list(sessoes)
+            agrupado: dict[str, list[SessaoAudio]] = {}
+            for s in relevantes:
+                agrupado.setdefault(_chave_canonica(s), []).append(s)
+            apps = []
+            for chave, grupo in agrupado.items():
+                rep = next((s for s in grupo if s.ativa), grupo[0])
+                apps.append({
+                    "app": _nome_amigavel(rep),
+                    "key": chave,
+                    "executable": rep.executavel,
+                    "pid": rep.pid,
+                    "volume": rep.volume,
+                    "muted": bool(rep.mudo),
+                    "active": any(s.ativa for s in grupo),
+                })
+            resumo = _resumo_sessoes(relevantes) if relevantes else "Nenhuma sessão de áudio aberta."
+            return {"ok": True, "apps": apps, "summary": resumo}
+    except Exception as e:
+        return {
+            "ok": False,
+            "apps": [],
+            "error": str(e),
+            "summary": f"Não consegui ler as sessões de áudio do Windows: {e}",
+        }
+
+
 def listar_volumes_apps(provedor=_sessoes_wasapi) -> str:
     """Lista todos os aplicativos com sessão de áudio ativa/pausada e seus volumes."""
     try:

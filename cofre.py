@@ -41,14 +41,15 @@ _trava = threading.Lock()
 PROVEDORES = ("gemini", "groq", "nvidia", "openai", "openrouter", "mistral",
               "deepseek", "cerebras", "together", "xai")
 OUTROS = ("telegram_token", "telegram_uid")
-# Credenciais de serviços que não são provedores de IA: e-mail (IMAP/SMTP) e Spotify.
+# Credenciais de serviços que não são provedores de IA: e-mail (IMAP/SMTP), Spotify e Fish Audio.
 SERVICOS = ("email_endereco", "email_senha", "spotify_client_id",
-            "spotify_client_secret", "spotify_refresh")
+            "spotify_client_secret", "spotify_refresh", "voz_nuvem_chave")
 CREDENCIAIS = PROVEDORES + OUTROS + SERVICOS
 _ATRIBUTO = {"email_endereco": "EMAIL_ENDERECO", "email_senha": "EMAIL_SENHA",
              "spotify_client_id": "SPOTIFY_CLIENT_ID",
              "spotify_client_secret": "SPOTIFY_CLIENT_SECRET",
-             "spotify_refresh": "SPOTIFY_REFRESH"}
+             "spotify_refresh": "SPOTIFY_REFRESH",
+             "voz_nuvem_chave": "VOZ_NUVEM_CHAVE"}
 NOMES = {
     "gemini": "Gemini", "groq": "Groq", "nvidia": "NVIDIA Build",
     "openai": "OpenAI", "openrouter": "OpenRouter", "mistral": "Mistral",
@@ -58,6 +59,7 @@ NOMES = {
     "email_endereco": "E-mail (endereço)", "email_senha": "E-mail (senha de app)",
     "spotify_client_id": "Spotify (client ID)", "spotify_client_secret": "Spotify (client secret)",
     "spotify_refresh": "Spotify (refresh token)",
+    "voz_nuvem_chave": "Fish Audio (chave API)",
 }
 # Página oficial onde cada serviço mostra/cria a chave. O processo principal do
 # Electron valida esta lista antes de abrir o navegador (nada de URL arbitrária).
@@ -79,6 +81,7 @@ LINKS = {
     "spotify_client_id": "https://developer.spotify.com/dashboard",
     "spotify_client_secret": "https://developer.spotify.com/dashboard",
     "spotify_refresh": "https://developer.spotify.com/dashboard",
+    "voz_nuvem_chave": "https://fish.audio/app/api-keys",
 }
 ENTROPIA_LABEL = b"ULTRON-Cofre-v1"
 

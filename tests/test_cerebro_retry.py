@@ -108,12 +108,21 @@ class BackoffTests(unittest.TestCase):
     def test_excecoes_reais_do_sdk_sao_transitorias(self):
         import openai
 
-        resposta429 = types.SimpleNamespace(status_code=429, headers={}, request=None)
-        resposta500 = types.SimpleNamespace(status_code=500, headers={}, request=None)
+        # openai>=3 sanitiza request/response nos erros (_error_request/_error_response):
+        # a fake precisa de headers, history e next_request, com request identico ao da resposta.
+        def _resposta_fake(status):
+            req = types.SimpleNamespace(headers={})
+            return types.SimpleNamespace(status_code=status, headers={}, request=req,
+                                         history=[], next_request=None)
+
+        resposta429 = _resposta_fake(429)
+        resposta500 = _resposta_fake(500)
         self.assertTrue(cerebro._transitorio(
             openai.RateLimitError("limite", response=resposta429, body=None)))
-        self.assertTrue(cerebro._transitorio(openai.APITimeoutError(request=object())))
-        self.assertTrue(cerebro._transitorio(openai.APIConnectionError(request=object())))
+        self.assertTrue(cerebro._transitorio(
+            openai.APITimeoutError(request=types.SimpleNamespace(headers={}))))
+        self.assertTrue(cerebro._transitorio(
+            openai.APIConnectionError(request=types.SimpleNamespace(headers={}))))
         self.assertTrue(cerebro._transitorio(
             openai.InternalServerError("erro", response=resposta500, body=None)))
 

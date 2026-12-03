@@ -587,10 +587,63 @@ class MobileApiTests(unittest.TestCase):
         self.assertEqual(self.lock_calls, 1)
 
     def test_is_private_client_ip_rejeita_publico_e_metadata(self):
-        for ok_ip in ("192.168.1.20", "10.0.0.5", "172.16.0.9", "127.0.0.1", "::1", "::ffff:192.168.1.5"):
+        for ok_ip in ("192.168.1.20", "10.0.0.5", "172.16.0.9", "100.64.1.2", "100.100.50.10", "127.0.0.1", "::1", "::ffff:192.168.1.5"):
             self.assertTrue(mobile_api.is_private_client_ip(ok_ip), ok_ip)
         for bad_ip in ("169.254.169.254", "fe80::1", "0.0.0.0", "8.8.8.8", "2001:4860:4860::8888", ""):
             self.assertFalse(mobile_api.is_private_client_ip(bad_ip), bad_ip)
+
+    def test_ping_e_poll_atualizam_snapshot_ao_vivo(self):
+        import mobile_bridge
+        br = mobile_bridge.MobileReverseBridge()
+        mobile_bridge.set_bridge(br)
+        self.addCleanup(lambda: mobile_bridge.set_bridge(None))
+        srv, url = mobile_api.create_mobile_server(
+            runtime=self.runtime,
+            host="127.0.0.1",
+            port=0,
+            now_fn=lambda: self.now_ts,
+            dispatcher=self.dispatcher,
+            bridge=br,
+        )
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            pair = self._pair("pixel-9")
+            nonce = secrets.token_hex(16)
+            ts = str(int(self.now_ts * 1000))
+            body = json.dumps({
+                "device_id": "pixel-9",
+                "command": "PING",
+                "args": {},
+                "timestamp": ts,
+                "nonce": nonce,
+            })
+            sig = mobile_api.compute_command_signature(pair["shared_secret"], ts, nonce, body)
+            req = Request(
+                f"{url}/api/mobile/command",
+                data=body.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Ultron-Device": "pixel-9",
+                    "X-Ultron-Timestamp": ts,
+                    "X-Ultron-Nonce": nonce,
+                    "X-Ultron-Signature": sig,
+                },
+                method="POST",
+            )
+            with urlopen(req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                resp_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(resp_data["ok"])
+                self.assertEqual(resp_data["command"], "PING")
+            snap = br.connection_snapshot()
+            self.assertTrue(snap["connected"])
+            self.assertEqual(snap["device_id"], "pixel-9")
+            self.assertEqual(snap["last_event"], "ping")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
 
     def test_rotas_pareamento_na_api_loopback_desktop(self):
         token = secrets.token_urlsafe(32)
@@ -633,9 +686,13 @@ class MobileApiTests(unittest.TestCase):
             self.assertTrue(rot["mobile_server_running"])
             self.assertTrue(rot["pairing_uri"].startswith("ultron://pair?"))
             self.assertTrue(rot["qr_data_uri"].startswith("data:image/svg+xml;base64,"))
+            qr_reaberto = rt.mobile_pairing_qr()
+            self.assertFalse(qr_reaberto["rotated"])
+            self.assertEqual(qr_reaberto["shared_secret"], rot["shared_secret"])
             st = rt.mobile_pairing_status()
             self.assertTrue(st["mobile_server_running"])
             self.assertTrue(st["configured"])
+            self.assertIn("connection", st)
 
             rev = rt.mobile_pairing_revoke()
             self.assertFalse(rev["configured"])

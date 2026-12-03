@@ -379,9 +379,16 @@ def _encerrar_pid(pid: int) -> bool:
     return False
 
 
-def encerrar_processos_travados(matar: bool = True) -> dict[str, Any]:
+def encerrar_processos_travados(matar: bool = True, alvo: str = "") -> dict[str, Any]:
     """Identifica programas não respondendo e os encerra antes que afetem o shell."""
     travados = _listar_janelas_travadas()
+    alvo_norm = str(alvo or "").strip().lower()
+    if alvo_norm and alvo_norm not in {"all", "todos", "*"}:
+        travados = [
+            it for it in travados
+            if alvo_norm in str(it.get("exe") or "").lower()
+            or alvo_norm in str(it.get("titulo") or "").lower()
+        ]
     encerrados = []
     ignorados_protegidos = 0
 
@@ -595,6 +602,59 @@ def _aplicar_plano_energia(guid: str) -> bool:
         return False
 
 
+def listar_planos_energia() -> dict[str, Any]:
+    """Lista os planos de energia disponíveis e identifica o plano ativo."""
+    ativo_guid = _obter_plano_energia_ativo().lower()
+    conhecidos = [
+        {"id": "power_saver", "name": "Economia de Energia", "guid": GUID_SILENCIOSO},
+        {"id": "balanced", "name": "Equilibrado", "guid": GUID_EQUILIBRADO},
+        {"id": "high_performance", "name": "Alto Desempenho", "guid": GUID_ALTO_DESEMPENHO},
+        {"id": "ultimate_performance", "name": "Desempenho Máximo", "guid": GUID_DESEMPENHO_MAXIMO},
+    ]
+    por_guid = {p["guid"].lower(): dict(p) for p in conhecidos}
+    planos: list[dict[str, Any]] = []
+
+    if os.name == "nt":
+        try:
+            import re
+            import subprocess
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                ["powercfg", "/list"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=flags,
+            )
+            if res.returncode == 0:
+                for linha in (res.stdout or "").splitlines():
+                    m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*\(([^)]+)\)", linha)
+                    if m:
+                        guid = m.group(1).lower()
+                        nome = m.group(2).strip()
+                        base = por_guid.get(guid)
+                        planos.append({
+                            "id": base["id"] if base else guid,
+                            "name": nome or (base["name"] if base else guid),
+                            "guid": guid,
+                            "active": (guid == ativo_guid) or linha.rstrip().endswith("*"),
+                        })
+        except Exception:
+            pass
+
+    if not planos:
+        for item in conhecidos:
+            planos.append({**item, "active": item["guid"].lower() == ativo_guid})
+
+    ativo_item = next((p for p in planos if p.get("active")), None)
+    return {
+        "sucesso": True,
+        "ativo_guid": ativo_guid,
+        "ativo_nome": ativo_item["name"] if ativo_item else ativo_guid,
+        "planos": planos,
+    }
+
+
 def gerenciar_plano_energia(modo: str = "auto", esquema: str = "") -> dict[str, Any]:
     """Alterna o plano de energia nativo com base na carga e modo solicitado."""
     estado = carregar_estado_bloco2()
@@ -746,6 +806,34 @@ def _obter_temperatura_cpu() -> float | None:
                         return round(float(entry.current), 1)
     except Exception:
         pass
+    return None
+
+
+def _obter_temperatura_gpu() -> float | None:
+    """Lê a temperatura atual da GPU via nvidia-smi quando disponível."""
+    import shutil
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        import subprocess
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        res = subprocess.run(
+            [exe, "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            creationflags=flags,
+        )
+        for linha in (res.stdout or "").splitlines():
+            limpa = linha.strip()
+            if not limpa:
+                continue
+            val = float(limpa)
+            if 10.0 <= val <= 115.0:
+                return round(val, 1)
+    except Exception:
+        return None
     return None
 
 

@@ -8,6 +8,7 @@ Princípios:
 """
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import threading
@@ -21,6 +22,35 @@ import config
 import seguranca
 
 _TASK_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+_STATUS_ATIVOS = frozenset({"na_fila", "executando"})
+_STATUS_NAO_PODAR = frozenset({"na_fila", "executando", "aguardando_aprovacao"})
+
+
+def _categoria_status(status: str) -> str:
+    st = str(status or "").strip().lower()
+    if st in _STATUS_ATIVOS:
+        return "em_andamento"
+    if st == "aguardando_aprovacao":
+        return "aguardando_aprovacao"
+    return "concluido"
+
+
+def _sanitizar_artefato(valor) -> dict | None:
+    if not isinstance(valor, dict):
+        return None
+    limpo: dict = {}
+    for k, v in valor.items():
+        chave = str(k)[:40]
+        low = chave.lower()
+        if any(s in low for s in ("token", "secret", "chave", "password", "pin")):
+            continue
+        if isinstance(v, (bool, int, float)):
+            limpo[chave] = v
+        elif isinstance(v, str):
+            limpo[chave] = seguranca.redigir(v)[:500]
+        elif isinstance(v, list):
+            limpo[chave] = [seguranca.redigir(str(x))[:200] for x in v[:10]]
+    return limpo or None
 
 
 class GerenciadorTarefas:
@@ -69,12 +99,14 @@ class GerenciadorTarefas:
 
     @staticmethod
     def _publico(item: dict) -> dict:
+        status = item["status"]
         return {
             "id": item["id"],
             "perfil": item["perfil"],
             "perfil_nome": item["perfil_nome"],
             "objetivo": item["objetivo"],
-            "status": item["status"],
+            "status": status,
+            "categoria": _categoria_status(status),
             "etapa": item["etapa"],
             "passo_atual": item["passo_atual"],
             "total_passos": item["total_passos"],
@@ -85,6 +117,9 @@ class GerenciadorTarefas:
             "erro": item["erro"],
             "fontes_count": item["fontes_count"],
             "tem_relatorio": bool(item.get("relatorio_arquivo")),
+            "requer_aprovacao": bool(item.get("requer_aprovacao")),
+            "aprovacao_motivo": str(item.get("aprovacao_motivo") or ""),
+            "artefato": item.get("artefato"),
         }
 
     def _emitir(self, item: dict) -> None:
@@ -112,18 +147,33 @@ class GerenciadorTarefas:
         except Exception:
             pass
 
-    def _enviar_ao_palco(self, titulo: str, markdown: str) -> None:
+    def _enviar_ao_palco(
+        self,
+        titulo: str,
+        markdown: str,
+        *,
+        palco_id: str | None = None,
+        etapa: str = "",
+        concluido: bool = True,
+    ) -> str | None:
         if callable(self._publicar_palco):
             try:
                 self._publicar_palco(titulo, markdown)
             except Exception:
                 pass
-            return
+            return palco_id
         try:
             import palco
-            palco.mostrar("texto", markdown, titulo=titulo)
+            res = palco.atualizar_progresso(
+                palco_id,
+                titulo,
+                markdown,
+                etapa=etapa or ("Concluído" if concluido else "Em andamento"),
+                concluido=concluido,
+            )
+            return res.get("id") if isinstance(res, dict) else palco_id
         except Exception:
-            pass
+            return palco_id
 
     def _salvar_relatorio(self, task_id: str, markdown: str) -> str | None:
         if not markdown:
@@ -143,7 +193,7 @@ class GerenciadorTarefas:
     def _podar_historico(self) -> None:
         while len(self._ordem) > self._max_historico:
             candidato = next(
-                (tid for tid in self._ordem if self._tarefas.get(tid, {}).get("status") not in ("na_fila", "executando")),
+                (tid for tid in self._ordem if self._tarefas.get(tid, {}).get("status") not in _STATUS_NAO_PODAR),
                 None,
             )
             if candidato is None:
@@ -157,7 +207,14 @@ class GerenciadorTarefas:
         with self._lock:
             return sum(
                 1 for item in self._tarefas.values()
-                if item["status"] in ("na_fila", "executando")
+                if item["status"] in _STATUS_ATIVOS
+            )
+
+    def pendentes_aprovacao_count(self) -> int:
+        with self._lock:
+            return sum(
+                1 for item in self._tarefas.values()
+                if item["status"] == "aguardando_aprovacao"
             )
 
     def iniciar(
@@ -167,6 +224,7 @@ class GerenciadorTarefas:
         perfil: str = "pesquisador",
         abrir_palco: bool = True,
         origem: str = "desktop",
+        params: dict | None = None,
     ) -> dict:
         chave_perfil = str(perfil or "pesquisador").strip().lower()
         spec = agentes.PERFIS.get(chave_perfil)
@@ -204,6 +262,9 @@ class GerenciadorTarefas:
                 "relatorio_arquivo": None,
                 "relatorio_md": "",
                 "origem": str(origem)[:24],
+                "requer_aprovacao": False,
+                "aprovacao_motivo": "",
+                "artefato": None,
             }
             self._tarefas[task_id] = item
             self._ordem.append(task_id)
@@ -212,7 +273,7 @@ class GerenciadorTarefas:
 
             t = threading.Thread(
                 target=self._executar_worker,
-                args=(task_id, spec.id, obj, cancel_ev, bool(abrir_palco)),
+                args=(task_id, spec.id, obj, cancel_ev, bool(abrir_palco), dict(params) if params is not None else None),
                 name=f"ultron-subagente-{task_id}",
                 daemon=True,
             )
@@ -228,7 +289,11 @@ class GerenciadorTarefas:
         objetivo: str,
         cancel_ev: threading.Event,
         abrir_palco: bool,
+        params: dict | None = None,
     ) -> None:
+        palco_state: dict[str, str | None] = {"id": None}
+        titulo_base = f"{agentes.PERFIS[perfil_id].nome}: {seguranca.redigir(objetivo)[:60]}"
+
         def _progresso(etapa: str, atual: int, total: int) -> None:
             with self._lock:
                 item = self._tarefas.get(task_id)
@@ -239,13 +304,32 @@ class GerenciadorTarefas:
                 item["total_passos"] = max(1, total)
                 item["atualizado_em"] = time.time()
             self._emitir(item)
+            if abrir_palco and self._publicar_palco is None:
+                previa = f"# {titulo_base}\n\n- **Etapa ({atual}/{max(1, total)}):** {etapa}\n- **Status:** em andamento..."
+                palco_state["id"] = self._enviar_ao_palco(
+                    titulo_base,
+                    previa,
+                    palco_id=palco_state["id"],
+                    etapa=f"{atual}/{max(1, total)} · {etapa}",
+                    concluido=False,
+                )
 
         try:
+            kwargs_exec = {"progresso_cb": _progresso, "cancel_event": cancel_ev}
+            if params is not None:
+                try:
+                    sig = inspect.signature(self._executor_perfil)
+                    if "params" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        kwargs_exec["params"] = params
+                except (TypeError, ValueError):
+                    pass
+
             resultado = self._executor_perfil(
                 perfil_id,
                 objetivo,
-                progresso_cb=_progresso,
-                cancel_event=cancel_ev,
+                **kwargs_exec,
             )
             cancelada = bool(cancel_ev.is_set() or (isinstance(resultado, dict) and resultado.get("cancelada")))
             if cancelada:
@@ -263,27 +347,47 @@ class GerenciadorTarefas:
             relatorio_md = str((resultado or {}).get("relatorio_md") or "").strip()
             fontes = list((resultado or {}).get("fontes") or [])
             arquivo = self._salvar_relatorio(task_id, relatorio_md)
+            aguarda_aprovacao = bool(isinstance(resultado, dict) and resultado.get("aguardando_aprovacao"))
+            motivo_aprov = seguranca.redigir(
+                str((resultado or {}).get("aprovacao_motivo") or "Aprovação humana necessária.")
+            )[:240] if aguarda_aprovacao else ""
+            artefato = _sanitizar_artefato(
+                resultado.get("artefato") or resultado.get("worktree") or resultado.get("verificacao")
+            ) if isinstance(resultado, dict) else None
 
             with self._lock:
                 item = self._tarefas.get(task_id)
                 if item is None:
                     return
-                item["status"] = "concluida"
-                item["etapa"] = "Concluída"
+                item["status"] = "aguardando_aprovacao" if aguarda_aprovacao else "concluida"
+                item["etapa"] = "Aguardando aprovação" if aguarda_aprovacao else "Concluída"
                 item["passo_atual"] = item["total_passos"]
                 item["resumo"] = resumo
                 item["fontes_count"] = len(fontes)
                 item["relatorio_arquivo"] = arquivo
                 item["relatorio_md"] = seguranca.redigir(relatorio_md)[:18000] if relatorio_md else ""
-                item["concluido_em"] = time.time()
-                item["atualizado_em"] = item["concluido_em"]
+                item["requer_aprovacao"] = aguarda_aprovacao
+                item["aprovacao_motivo"] = motivo_aprov
+                item["artefato"] = artefato
+                agora_fim = time.time()
+                item["concluido_em"] = None if aguarda_aprovacao else agora_fim
+                item["atualizado_em"] = agora_fim
                 snap = self._publico(item)
             self._emitir(item)
 
             if abrir_palco and relatorio_md:
                 titulo_palco = f"{snap['perfil_nome']}: {snap['objetivo'][:60]}"
-                self._enviar_ao_palco(titulo_palco, item["relatorio_md"])
-            self._notificar(f"{snap['perfil_nome']} concluída. {resumo}")
+                self._enviar_ao_palco(
+                    titulo_palco,
+                    item["relatorio_md"],
+                    palco_id=palco_state["id"],
+                    etapa="Aguardando aprovação" if aguarda_aprovacao else "Concluída",
+                    concluido=not aguarda_aprovacao,
+                )
+            if aguarda_aprovacao:
+                self._notificar(f"{snap['perfil_nome']} aguarda aprovação. {resumo}")
+            else:
+                self._notificar(f"{snap['perfil_nome']} concluída. {resumo}")
         except Exception as erro:
             msg_erro = seguranca.redigir(f"{type(erro).__name__}: {erro}")[:180]
             with self._lock:
@@ -307,6 +411,54 @@ class GerenciadorTarefas:
                 for tid in reversed(self._ordem)
                 if tid in self._tarefas
             ]
+
+    def ledger(self) -> dict:
+        """Agrupa tarefas no quadro Sinal vs. Ruído: em_andamento, aguardando_aprovacao e concluido."""
+        em_andamento: list[dict] = []
+        aguardando: list[dict] = []
+        concluido: list[dict] = []
+        for item in self.listar():
+            cat = item.get("categoria") or _categoria_status(item.get("status", ""))
+            if cat == "em_andamento":
+                em_andamento.append(item)
+            elif cat == "aguardando_aprovacao":
+                aguardando.append(item)
+            else:
+                concluido.append(item)
+        return {
+            "em_andamento": em_andamento,
+            "aguardando_aprovacao": aguardando,
+            "concluido": concluido,
+            "contadores": {
+                "em_andamento": len(em_andamento),
+                "aguardando_aprovacao": len(aguardando),
+                "concluido": len(concluido),
+                "total": len(em_andamento) + len(aguardando) + len(concluido),
+            },
+        }
+
+    def resolver_aprovacao(self, task_id: str, aprovada: bool, *, metodo: str = "pin") -> dict:
+        if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id.strip()):
+            raise ValueError("Identificador de tarefa inválido.")
+        tid = task_id.strip()
+        with self._lock:
+            item = self._tarefas.get(tid)
+            if item is None:
+                raise LookupError(tid)
+            if item["status"] != "aguardando_aprovacao":
+                raise RuntimeError("A tarefa não está aguardando aprovação.")
+            agora = time.time()
+            item["requer_aprovacao"] = False
+            if aprovada:
+                item["status"] = "concluida"
+                item["etapa"] = f"Aprovada ({str(metodo or 'pin')[:24]})"
+            else:
+                item["status"] = "cancelada"
+                item["etapa"] = "Rejeitada na revisão"
+            item["concluido_em"] = agora
+            item["atualizado_em"] = agora
+            self._emitir(item)
+            return self._publico(item)
 
     def obter(self, task_id: str, incluir_relatorio: bool = False) -> dict | None:
         if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id.strip()):
@@ -371,12 +523,31 @@ def gerenciador() -> GerenciadorTarefas:
     return _GERENCIADOR
 
 
-def iniciar(objetivo: str, *, perfil: str = "pesquisador", abrir_palco: bool = True, origem: str = "desktop") -> dict:
-    return _GERENCIADOR.iniciar(objetivo, perfil=perfil, abrir_palco=abrir_palco, origem=origem)
+def iniciar(
+    objetivo: str,
+    *,
+    perfil: str = "pesquisador",
+    abrir_palco: bool = True,
+    origem: str = "desktop",
+    params: dict | None = None,
+) -> dict:
+    return _GERENCIADOR.iniciar(objetivo, perfil=perfil, abrir_palco=abrir_palco, origem=origem, params=params)
 
 
 def listar() -> list[dict]:
     return _GERENCIADOR.listar()
+
+
+def ledger() -> dict:
+    return _GERENCIADOR.ledger()
+
+
+def resolver_aprovacao(task_id: str, aprovada: bool, *, metodo: str = "pin") -> dict:
+    return _GERENCIADOR.resolver_aprovacao(task_id, aprovada, metodo=metodo)
+
+
+def pendentes_aprovacao_count() -> int:
+    return _GERENCIADOR.pendentes_aprovacao_count()
 
 
 def obter(task_id: str, incluir_relatorio: bool = False) -> dict | None:

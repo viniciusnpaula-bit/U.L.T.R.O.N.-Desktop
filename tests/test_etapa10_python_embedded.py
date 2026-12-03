@@ -1,9 +1,9 @@
-"""Testes de isolamento e validação do Python 3.12 Embedded.
+"""Testes de isolamento e validação do Python 3.14 Embedded.
 
-Etapa 10.2: Construção Automatizada do Python 3.12 Embedded (64 bits).
+Etapa 10.2: Construção Automatizada do Python 3.14 Embedded (64 bits).
 Valida:
-1. Inicialização do python.exe embedded e versão 3.12.9 (64 bits).
-2. Configuração estrita de python312._pth com carregamento de site e site-packages.
+1. Inicialização do python.exe embedded e versão 3.14.10 (64 bits).
+2. Configuração estrita de python314._pth com carregamento de site e site-packages.
 3. Importação das extensões nativas C/C++/Rust: NumPy, OpenCV, Pygame-CE, Cryptography, sounddevice, psutil.
 4. Importação e funcionalidade de WinRT (Security & Credentials UI).
 5. Importação e funcionalidade dos módulos centrais do U.L.T.R.O.N. Desktop.
@@ -102,7 +102,7 @@ def test_01_binario_python_embedded_existe_e_versao() -> None:
     assert PYTHON_EXE.is_file(), f"python.exe não existe em {PYTHON_EXE}"
     res = _exec_embedded(["--version"])
     assert res.returncode == 0, f"Falha ao executar python.exe --version: {res.stderr}"
-    assert "3.12.9" in res.stdout, f"Versão esperada 3.12.9, obtida: {res.stdout}"
+    assert "3.14.10" in res.stdout, f"Versão esperada 3.14.10, obtida: {res.stdout}"
 
 
 def test_02_arquitetura_e_bitness_64bit() -> None:
@@ -120,13 +120,14 @@ def test_02_arquitetura_e_bitness_64bit() -> None:
 
 
 def test_03_configuracao_pth_e_site() -> None:
-    pth_file = RUNTIME_DIR / "python312._pth"
-    assert pth_file.is_file(), "python312._pth não encontrado"
+    pth_file = RUNTIME_DIR / "python314._pth"
+    assert pth_file.is_file(), "python314._pth não encontrado"
     content = pth_file.read_text(encoding="utf-8")
 
-    assert "Lib" in content, "Lib ausente em python312._pth"
-    assert "Lib/site-packages" in content, "Lib/site-packages ausente em python312._pth"
-    assert "import site" in content, "import site ausente em python312._pth"
+    assert "Lib" in content, "Lib ausente em python314._pth"
+    # o builder escreve "Lib\site-packages" (Windows); aceita as duas barras
+    assert "site-packages" in content, "site-packages ausente em python314._pth"
+    assert "import site" in content, "import site ausente em python314._pth"
 
     # Testa que o módulo site é importável e tem caminhos válidos
     code = (
@@ -281,7 +282,7 @@ def test_13_manifesto_runtime_info_valido() -> None:
     assert MANIFEST_FILE.is_file(), f"Manifesto {MANIFEST_FILE} não encontrado"
     data = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
 
-    assert data.get("python_version") == "3.12.9"
+    assert data.get("python_version") == "3.14.10"
     assert data.get("architecture") == "AMD64"
     assert data.get("bitness") == 64
     assert data.get("size_mb", 0) > 100
@@ -306,7 +307,7 @@ def test_14_repetibilidade_e_verificacao_check() -> None:
     stderr_txt = res.stderr.decode("utf-8", errors="replace")
 
     assert res.returncode == 0, f"Falha na verificação --check do runtime:\n{stdout_txt}\n{stderr_txt}"
-    assert "3.12.9" in stdout_txt
+    assert "3.14.10" in stdout_txt
     assert "407" in stdout_txt or "MB" in stdout_txt
 
 

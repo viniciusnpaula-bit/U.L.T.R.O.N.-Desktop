@@ -358,8 +358,8 @@ def encode_matrix(text: str) -> list[list[bool]]:
     return best_mat
 
 
-def render_svg(text: str, *, quiet: int = 4, module_px: int = 6) -> str:
-    """Renderiza o QR Code como SVG nítido com fundo branco e quiet zone."""
+def render_svg(text: str, *, quiet: int = 5, module_px: int = 8) -> str:
+    """Renderiza o QR Code como SVG de alto contraste com fundo branco sólido e quiet zone ampla."""
     mat = encode_matrix(text)
     n = len(mat)
     total = (n + quiet * 2) * module_px
@@ -382,11 +382,11 @@ def render_svg(text: str, *, quiet: int = 4, module_px: int = 6) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" '
         f'width="{total}" height="{total}" shape-rendering="crispEdges">'
         f'<rect width="100%" height="100%" fill="#ffffff"/>'
-        f'<g fill="#0b0d13">{body}</g></svg>'
+        f'<g fill="#000000">{body}</g></svg>'
     )
 
 
-def render_svg_data_uri(text: str, *, quiet: int = 4, module_px: int = 6) -> str:
+def render_svg_data_uri(text: str, *, quiet: int = 5, module_px: int = 8) -> str:
     """Devolve Data URI image/svg+xml pronta para <img src="..."> sob CSP estrita."""
     svg = render_svg(text, quiet=quiet, module_px=module_px).encode("utf-8")
     return "data:image/svg+xml;base64," + base64.b64encode(svg).decode("ascii")

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="ultron">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark"><title>U.L.T.R.O.N.</title>
@@ -8,14 +8,17 @@
 <meta property="og:description" content="Assistente local para Windows com voz, palco integrado e controles de segurança.">
 <link rel="icon" type="image/png" href="icons/ULTRON-Logo.png"><link rel="stylesheet" href="style.css">
 <script src="zoom-lock.js"></script>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: ultron-palco: https: http:; media-src 'self' ultron-palco: https: http:; frame-src ultron-palco: https: http:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: ultron-palco: https: http:; media-src 'self' ultron-palco: https: http:; frame-src 'self' ultron-palco: https: http:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="ultron-version" content="3.1.0">
 </head>
 <body>
 <canvas id="field" aria-hidden="true"></canvas>
+<canvas id="gridCanvas" aria-hidden="true"></canvas>
 <div class="vignette" aria-hidden="true"></div>
+<div class="control-frame" id="activeControlFrame" aria-live="polite" hidden><span id="activeControlLabel">CONTROLE ATIVO</span></div>
 
 <div class="stage" id="stage">
+  <div class="window-drag-bar" id="windowDragBar" aria-hidden="true"><span class="focus-top-accent" id="focusTopAccent"></span></div>
 
   <!-- ── faixa superior: identidade, tema e sinais reais ──────────────── -->
   <header class="bridge">
@@ -26,11 +29,10 @@
         <small><span id="headerProfile">núcleo local</span> · <span id="headerStyle">jeito padrão</span></small>
       </div>
     </div>
-    <div class="theme-pills" role="group" aria-label="Tema visual">
+    <div class="theme-pills" id="themePillsBar" role="group" aria-label="Tema visual" hidden>
       <button type="button" class="theme-pill" data-theme-pill="ultron" aria-pressed="true" aria-label="Tema ULTRON">ULTRON</button>
-      <button type="button" class="theme-pill" data-theme-pill="jarvis" aria-pressed="false" aria-label="Tema JARVIS">JARVIS</button>
-      <button type="button" class="theme-pill" data-theme-pill="amber" aria-pressed="false" aria-label="Tema VISÃO">VISÃO</button>
-      <button type="button" class="theme-pill" data-theme-pill="emerald" aria-pressed="false" aria-label="Tema EDITH">EDITH</button>
+      <button type="button" class="theme-pill" data-theme-pill="jarvis" aria-pressed="false" aria-label="Tema JARVIS" hidden>JARVIS</button>
+      <button type="button" class="theme-pill" data-theme-pill="amber" aria-pressed="false" aria-label="Tema VISÃO" hidden>V.I.S.Ã.O.</button>
     </div>
     <div class="bridge-signals" role="group" aria-label="Sinais do sistema">
       <span class="signal" id="signalCore"><i class="led"></i><span>núcleo</span><b id="signalCoreText">--</b></span>
@@ -71,7 +73,7 @@
       <div class="comms-list" id="commsList" role="tabpanel" aria-labelledby="chatTab" aria-live="polite" aria-label="Mensagens do bate-papo">
         <div class="comms-empty" id="commsEmpty">
           <b>Ainda não há mensagens.</b>
-          <span>Diga "Ei, Ultron" ou escreva abaixo. Cada mensagem, de voz ou texto, aparece aqui.</span>
+          <span>Envie um comando por voz ou escreva abaixo. Cada mensagem aparece aqui.</span>
         </div>
       </div>
       <footer class="dock-foot">
@@ -81,8 +83,16 @@
     </aside>
 
     <section class="chamber" id="chamber" data-state="connecting" aria-label="Câmara do núcleo">
+      <!-- pílula de voz adaptativa (captura -> header consolidado 36px acima do palco) -->
+      <div class="voice-pill" id="voicePill" data-substate="idle" role="status" aria-live="polite" hidden>
+        <span class="voice-pill-wave" id="voicePillWave" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></span>
+        <span class="voice-pill-icon" id="voicePillIcon" aria-hidden="true">◈</span>
+        <span class="voice-pill-text" id="voicePillText">Ouvindo…</span>
+        <span class="voice-pill-badge" id="voicePillBadge">VOZ</span>
+        <button type="button" class="ghost tiny voice-pill-close" id="voicePillClose" aria-label="Fechar aba atual do palco" hidden>✕</button>
+      </div>
       <!-- palco: ocupa o lugar do núcleo quando há algo para ver -->
-      <section class="palco" id="palco" aria-label="Palco do ULTRON" hidden>
+      <section class="palco" id="palco" aria-label="Palco do núcleo" hidden>
         <header class="palco-head">
           <div class="palco-id">
             <span class="eyebrow" id="palcoKind">palco</span>
@@ -103,7 +113,7 @@
 
       <div class="core-frame" id="core" data-state="connecting">
         <div class="reticle" aria-hidden="true"><i></i><i></i><i></i></div>
-        <canvas id="orbCanvas" role="img" aria-label="Núcleo animado do ULTRON"></canvas>
+        <canvas id="orbCanvas" role="img" aria-label="Núcleo animado"></canvas>
         <button type="button" class="core-mode" id="coreMode" aria-pressed="true" title="Alternar núcleo 3D/2D">3D</button>
         <div class="state-word" id="stateWord" aria-live="polite">CONECTANDO</div>
         <div class="state-hint" id="stateHint">Estabelecendo canal com o núcleo local</div>
@@ -151,7 +161,7 @@
   <footer class="console-hull">
     <div class="reply" id="reply" aria-live="polite">
       <span class="reply-caret" aria-hidden="true"></span>
-      <p id="responseText">Pronto. Diga "Ei, Ultron" ou escreva abaixo.</p>
+      <p id="responseText">Pronto. Aguardando comando por voz ou texto.</p>
       <span class="voice-sub" id="voiceSubStatus">--</span>
     </div>
 
@@ -168,8 +178,8 @@
     <!-- ── linha de comando: o único lugar onde se escreve ─────────── -->
     <form class="console" id="consoleForm" autocomplete="off">
       <span class="prompt" aria-hidden="true">›</span>
-      <label class="sr-only" for="commandInput">Comando para o ULTRON</label>
-      <input id="commandInput" placeholder='Diga "Ei, Ultron" ou digite um comando' maxlength="4000" spellcheck="false">
+      <label class="sr-only" for="commandInput">Comando para o núcleo ativo</label>
+      <input id="commandInput" placeholder="Diga a palavra de ativação ou digite um comando" maxlength="4000" spellcheck="false">
       <button type="button" class="ghost mic" id="micButton" aria-pressed="false" title="Pausar escuta contínua">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11v1.5a6.5 6.5 0 0 0 13 0V11M12 19v2.5M8.5 21.5h7"/></svg>
         <span id="micButtonLabel">escutando</span>
@@ -181,6 +191,61 @@
     </form>
     <div class="console-hint" id="consoleHint">Enter para enviar · Esc para limpar · Esc Esc para parar tudo · Ctrl+, ajustes</div>
   </footer>
+
+  <!-- dock inferior flutuante do Modo Foco & Interface Adaptativa -->
+  <nav class="focus-dock" id="focusDock" aria-label="Dock de interface adaptativa">
+    <div class="focus-dock-bar">
+      <button type="button" class="focus-dock-btn" id="dockModeToggle" aria-pressed="false" title="Alternar entre Modo Tático e Modo Foco (Ctrl+M)">
+        <span aria-hidden="true">◎</span>
+        <span class="focus-dock-label">Tático</span>
+      </button>
+      <button type="button" class="focus-dock-btn" id="dockHistoryToggle" aria-expanded="false" aria-controls="dockHistoryPopover" title="Histórico de comandos e cards fechados">
+        <span aria-hidden="true">↺</span>
+        <span>Histórico</span>
+      </button>
+      <button type="button" class="focus-dock-btn" id="dockMediaToggle" aria-expanded="false" aria-controls="dockMediaPopover" title="Controle rápido de mídia">
+        <span aria-hidden="true">♫</span>
+        <span>Mídia</span>
+      </button>
+      <button type="button" class="focus-dock-btn" id="dockConfigToggle" aria-expanded="false" aria-controls="dockConfigPopover" title="Perfis visuais, módulos e ajustes rápidos">
+        <span aria-hidden="true">⚙</span>
+        <span>Perfil</span>
+      </button>
+    </div>
+    <div class="dock-pagination" id="dockPagination" role="tablist" aria-label="Abas abertas no palco" hidden></div>
+
+    <section class="dock-popover" id="dockHistoryPopover" aria-label="Histórico e cards fechados" hidden>
+      <div class="dock-popover-head"><strong>Histórico da sessão</strong></div>
+      <div class="dock-popover-list" id="dockHistoryList"></div>
+      <div class="dock-popover-head"><strong>Cards fechados recentes</strong></div>
+      <div class="dock-popover-list" id="dockHistoryClosed"></div>
+    </section>
+
+    <section class="dock-popover" id="dockMediaPopover" aria-label="Controle rápido de mídia" hidden>
+      <div class="dock-popover-head"><strong>Mídia do sistema</strong></div>
+      <div class="dock-media-controls">
+        <button type="button" class="ghost tiny" id="dockMediaPrev" aria-label="Faixa anterior">⏮</button>
+        <button type="button" class="ghost tiny" id="dockMediaPlay" aria-label="Tocar ou pausar">⏯</button>
+        <button type="button" class="ghost tiny" id="dockMediaNext" aria-label="Próxima faixa">⏭</button>
+        <button type="button" class="ghost tiny" id="dockMediaVolDown" aria-label="Diminuir volume">🔉</button>
+        <button type="button" class="ghost tiny" id="dockMediaVolUp" aria-label="Aumentar volume">🔊</button>
+        <button type="button" class="ghost tiny" id="dockMediaMute" aria-label="Silenciar mídia">🔇</button>
+      </div>
+    </section>
+
+    <section class="dock-popover" id="dockConfigPopover" aria-label="Perfis visuais e módulos do palco" hidden>
+      <div id="dockProfileSection" hidden>
+        <div class="dock-popover-head"><strong>Perfil visual (HUD)</strong></div>
+        <div class="dock-popover-pills" id="dockProfilePills"></div>
+      </div>
+      <div class="dock-popover-head"><strong>Abrir módulo no palco</strong></div>
+      <div class="dock-popover-pills" id="dockModuleButtons"></div>
+      <div class="dock-popover-actions">
+        <button type="button" class="ghost tiny" id="dockAutoCloseToggle" role="switch" aria-checked="true">auto-fechar cards rápidos (2,5s): ativo</button>
+        <button type="button" class="ghost tiny" id="dockOpenFullSettings">todos os ajustes…</button>
+      </div>
+    </section>
+  </nav>
 </div>
 
 <!-- ── caixa lateral de sistema (mesma família do bate-papo; recolhe com o painel) ── -->
@@ -219,12 +284,13 @@
 
   <div class="drawer-body">
     <section class="block" data-drawer-cat="nucleo">
-      <h3 data-block-num="01">Cor do núcleo</h3>
-      <div class="swatches" id="themeSwatches" role="radiogroup" aria-label="Tema visual">
-        <button role="radio" class="swatch" data-theme="ultron" aria-label="U.L.T.R.O.N. (vermelho)"><i></i><span>ULTRON</span></button>
-        <button role="radio" class="swatch" data-theme="jarvis" aria-label="JARVIS (ciano)"><i></i><span>JARVIS</span></button>
-        <button role="radio" class="swatch" data-theme="amber" aria-label="VISÃO (âmbar)"><i></i><span>VISÃO</span></button>
-        <button role="radio" class="swatch" data-theme="emerald" aria-label="EDITH (verde)"><i></i><span>EDITH</span></button>
+      <h3 data-block-num="01">Núcleo visual</h3>
+      <div id="themeSwatchesGroup" hidden>
+        <div class="swatches" id="themeSwatches" role="radiogroup" aria-label="Tema visual">
+          <button role="radio" class="swatch" data-theme="ultron" aria-label="U.L.T.R.O.N. (vermelho)"><i></i><span>ULTRON</span></button>
+          <button role="radio" class="swatch" data-theme="jarvis" aria-label="JARVIS (azul)" hidden><i></i><span>JARVIS</span></button>
+          <button role="radio" class="swatch" data-theme="amber" aria-label="VISÃO (âmbar)" hidden><i></i><span>V.I.S.Ã.O.</span></button>
+        </div>
       </div>
       <div class="core-choice" role="radiogroup" aria-label="Modelo do núcleo">
         <button type="button" role="radio" data-core="3d" aria-checked="true">3D</button>
@@ -235,7 +301,7 @@
 
     <section class="block" id="voiceStyleBlock" data-drawer-cat="nucleo">
       <h3 data-block-num="02">Voz e Jeito</h3>
-      <p class="muted">Escolha como o ULTRON fala e como ele se comporta. O jeito muda o tom; as regras de segurança não mudam.</p>
+      <p class="muted">Escolha como o núcleo ativo fala e como ele se comporta. O jeito muda o tom; as regras de segurança não mudam.</p>
       <div class="seg-tabs" role="tablist" aria-label="Voz, jeito, microfone e sobre você">
         <button type="button" class="seg-tab" id="tabVoice" role="tab" aria-selected="true" aria-controls="paneVoice">voz</button>
         <button type="button" class="seg-tab" id="tabStyle" role="tab" aria-selected="false" aria-controls="paneStyle">jeito</button>
@@ -245,7 +311,7 @@
 
       <div class="seg-pane" id="paneVoice" role="tabpanel" aria-labelledby="tabVoice">
         <p class="micro nano" id="voiceActive">voz ativa: --</p>
-        <div class="choice-grid" id="voiceCards" role="radiogroup" aria-label="Voz do ULTRON"></div>
+        <div class="choice-grid" id="voiceCards" role="radiogroup" aria-label="Voz do núcleo ativo"></div>
         <label class="sr-only" for="voiceSelect">Voz</label>
         <select id="voiceSelect" hidden><option value="">voz padrão</option></select>
         <div class="field-row">
@@ -263,17 +329,41 @@
         <div class="field-row">
           <button type="button" class="ghost" id="bargeInToggle" aria-pressed="true">interrupção por voz (barge-in): ativo</button>
         </div>
+        <div class="field-col" style="margin-top: 10px;">
+          <p class="micro nano">vozes clonadas (Fish Audio)</p>
+          <p class="muted nano">Opcional. Define o ID da voz clonada usada no modo clássico; campos vazios usam o ID padrão ou Edge TTS.</p>
+          <div class="field-col">
+            <label for="fishVoiceUltron">ID Fish Audio — U.L.T.R.O.N.</label>
+            <input id="fishVoiceUltron" maxlength="128" autocomplete="off" spellcheck="false" placeholder="reference_id do ULTRON (ou padrão)">
+          </div>
+          <div class="field-col" id="fishVoiceJarvisRow" hidden>
+            <label for="fishVoiceJarvis">ID Fish Audio — J.A.R.V.I.S.</label>
+            <input id="fishVoiceJarvis" maxlength="128" autocomplete="off" spellcheck="false" placeholder="reference_id do JARVIS">
+          </div>
+          <div class="field-col" id="fishVoiceVisaoRow" hidden>
+            <label for="fishVoiceVisao">ID Fish Audio — V.I.S.Ã.O.</label>
+            <input id="fishVoiceVisao" maxlength="128" autocomplete="off" spellcheck="false" placeholder="reference_id do VISÃO">
+          </div>
+          <div class="field-row">
+            <button type="button" class="ghost" id="saveFishVoices">salvar IDs Fish Audio</button>
+          </div>
+          <p class="micro nano" id="fishVoiceStatus" role="status">--</p>
+        </div>
         <p class="micro nano" id="voiceModeNote" role="status">--</p>
         <p class="micro nano" id="testResult" role="status">--</p>
       </div>
 
       <div class="seg-pane" id="paneStyle" role="tabpanel" aria-labelledby="tabStyle" hidden>
-        <p class="micro nano">identidade</p>
-        <div class="swatches" id="profileSwatches" role="radiogroup" aria-label="Perfil de personalidade">
-          <button role="radio" class="swatch" data-profile="ultron" aria-label="ULTRON"><i></i><span>ULTRON</span></button>
-          <button role="radio" class="swatch" data-profile="jarvis" aria-label="JARVIS"><i></i><span>JARVIS</span></button>
-          <button role="radio" class="swatch" data-profile="visao" aria-label="VISÃO"><i></i><span>VISÃO</span></button>
-          <button role="radio" class="swatch" data-profile="edith" aria-label="EDITH"><i></i><span>EDITH</span></button>
+        <div id="profileIdentitySection" hidden>
+          <p class="micro nano">identidade</p>
+          <div class="swatches" id="profileSwatches" role="radiogroup" aria-label="Perfil de personalidade">
+            <button role="radio" class="swatch" data-profile="ultron" aria-label="ULTRON"><i></i><span>ULTRON</span></button>
+            <button role="radio" class="swatch" data-profile="jarvis" aria-label="JARVIS" hidden><i></i><span>JARVIS</span></button>
+            <button role="radio" class="swatch" data-profile="visao" aria-label="VISÃO" hidden><i></i><span>V.I.S.Ã.O.</span></button>
+          </div>
+          <div class="field-row" id="replaySynthesisRow" hidden>
+            <button type="button" class="ghost tiny synthesis-replay-btn" id="replaySynthesisBtn" title="Rever Síntese" aria-label="Rever Síntese">✦ Rever Síntese</button>
+          </div>
         </div>
         <p class="micro nano">jeito de falar</p>
         <div class="choice-grid" id="styleCards" role="radiogroup" aria-label="Jeito de falar"></div>
@@ -298,7 +388,7 @@
       </div>
 
       <div class="seg-pane" id="paneAbout" role="tabpanel" aria-labelledby="tabAbout" hidden>
-        <p class="muted">Opcional. Define como o ULTRON chama você e registra suas preferências.</p>
+        <p class="muted">Opcional. Define como o assistente chama você e registra suas preferências.</p>
         <div class="field-col">
           <label for="tratamentoInput">como devo te chamar</label>
           <input id="tratamentoInput" maxlength="40" placeholder="senhor, Pedro, doutor…">
@@ -371,6 +461,7 @@
             <option value="spotify_client_id">Spotify (client ID)</option>
             <option value="spotify_client_secret">Spotify (client secret)</option>
             <option value="spotify_refresh">Spotify (refresh token)</option>
+            <option value="voz_nuvem_chave">Fish Audio (chave API)</option>
           </select>
         </div>
         <div class="field-row">
@@ -408,7 +499,7 @@
 
     <section class="block" data-drawer-cat="memoria" hidden>
       <h3 data-block-num="05">Agenda</h3>
-      <p class="muted">Compromissos e fluxos agendados. Só disparam com o ULTRON aberto.</p>
+      <p class="muted">Compromissos e fluxos agendados. Só disparam com o aplicativo aberto.</p>
       <div id="agendaList" class="facts-list" aria-live="polite"></div>
       <p class="muted nano" id="agendaNote">--</p>
     </section>
@@ -427,7 +518,7 @@
         <h3 data-block-num="07">Skills</h3>
         <button type="button" class="ghost tiny" id="skillsRefresh">atualizar</button>
       </div>
-      <p class="muted">Procedimentos aprendidos pelo ULTRON. Skills criadas automaticamente ficam pendentes até você revisar os passos e aprovar.</p>
+      <p class="muted">Procedimentos aprendidos pelo núcleo. Skills criadas automaticamente ficam pendentes até você revisar os passos e aprovar.</p>
       <p class="skills-loading" id="skillsLoading" role="status" aria-live="polite" hidden>carregando skills…</p>
       <p class="micro nano" id="skillsNote" role="status">--</p>
       <h4 class="skills-subhead">Pendentes de aprovação</h4>
@@ -552,27 +643,27 @@
         </select>
       </div>
       <div class="canal-actions">
-        <button class="ghost" id="autostartToggle" role="switch" aria-checked="false" title="Iniciar o ULTRON automaticamente junto com o Windows">iniciar com o Windows: desligado</button>
+        <button class="ghost" id="autostartToggle" role="switch" aria-checked="false" title="Iniciar o aplicativo automaticamente junto com o Windows">iniciar com o Windows: desligado</button>
         <button class="ghost" id="testConnection">verificar conexão</button>
         <button class="ghost" id="toggleHud" title="Mostrar ou ocultar Dynamic Island">dynamic island</button>
       </div>
       <div class="canal-danger-zone">
         <button class="danger" id="emergencyStopButton">parada de emergência</button>
-        <button class="ghost" id="quitAppButton" title="Encerrar completamente o aplicativo">encerrar ULTRON</button>
+        <button class="ghost" id="quitAppButton" title="Encerrar completamente o aplicativo">encerrar aplicativo</button>
       </div>
       <p class="muted nano" id="settingsResult"></p>
     </section>
   </div>
   <footer class="drawer-foot">
     <div class="update-row">
-      <button class="solid" id="updateAction" title="Verificar no GitHub, baixar e aplicar a versão nova">atualizar ULTRON</button>
+      <button class="solid" id="updateAction" title="Verificar no GitHub, baixar e aplicar a versão nova">atualizar aplicativo</button>
       <button class="ghost" id="updateRestart" hidden title="Fechar, concluir a troca de arquivos e reabrir">reiniciar agora</button>
       <button class="ghost" id="updateRollback" hidden title="Voltar para a versão anterior">desfazer</button>
     </div>
     <div class="update-progress" id="updateProgress" hidden><i id="updateProgressBar"></i></div>
     <p class="update-line" id="updateLine" role="status" aria-live="polite">versão <b id="updateVersion">3.1.0</b> · <span id="updateState">não verificado</span></p>
     <p class="update-notes" id="updateNotes" hidden></p>
-    <span class="update-note">Minimizar ou fechar envia o ULTRON para a Dynamic Island no topo da tela.</span>
+    <span class="update-note">Minimizar ou fechar envia o núcleo para a Dynamic Island no topo da tela.</span>
   </footer>
 </section>
 
@@ -581,7 +672,7 @@
      aria-labelledby="unlockTitle" hidden>
   <div class="unlock-frame">
     <header class="unlock-bar">
-      <b id="unlockTitle">U.L.T.R.O.N. <span>acesso local</span></b>
+      <b id="unlockTitle">ACESSO LOCAL</b>
       <span>v<b id="unlockVersion">--</b> · <b id="unlockSession">bloqueado</b></span>
     </header>
     <div class="unlock-grid">
@@ -589,14 +680,14 @@
         <p class="eyebrow" id="unlockSessionLabel">01 · sessão</p>
         <dl class="unlock-facts">
           <dt>Windows Hello</dt><dd id="unlockHelloState">--</dd>
-          <dt>PIN do ULTRON</dt><dd id="unlockPinState">--</dd>
+          <dt>PIN local</dt><dd id="unlockPinState">--</dd>
           <dt>câmera</dt><dd id="unlockCameraState">--</dd>
         </dl>
         <div class="unlock-pin" id="unlockPinBlock" hidden>
-          <label for="unlockPin">PIN do ULTRON</label>
+          <label for="unlockPin">PIN local</label>
           <form id="unlockPinForm">
             <input id="unlockPin" type="password" inputmode="numeric" autocomplete="off"
-                   maxlength="64" aria-label="PIN do ULTRON">
+                   maxlength="64" aria-label="PIN local">
             <button class="solid" type="submit">desbloquear</button>
           </form>
         </div>
@@ -717,31 +808,44 @@
       <button type="button" class="ghost tiny" id="mobilePairClose" aria-label="Fechar janela de pareamento">fechar</button>
     </header>
     <p class="mobile-pair-status" id="mobilePairStatus" role="status" aria-live="polite">Verificando conexão local…</p>
+    <div class="mobile-pair-modes" id="mobilePairModeRow" role="group" aria-label="Rede do QR Code" hidden>
+      <button type="button" class="ghost tiny mobile-pair-mode" id="mobilePairModeLan" aria-pressed="true">Wi-Fi / LAN</button>
+      <button type="button" class="ghost tiny mobile-pair-mode" id="mobilePairModeTailscale" aria-pressed="false">Tailscale</button>
+    </div>
     <div class="mobile-pair-qr-box" id="mobilePairQrBox" hidden>
       <div class="mobile-pair-qr-frame">
         <img id="mobilePairQrImg" alt="QR Code de pareamento do U.L.T.R.O.N.">
       </div>
       <ol class="mobile-pair-steps">
-        <li>Conecte o celular e o PC no mesmo Wi-Fi.</li>
+        <li>Conecte o celular e o PC no mesmo Wi-Fi ou na mesma rede Tailscale.</li>
         <li>Abra o <b>U.L.T.R.O.N.</b> no celular e escaneie este QR Code.</li>
-        <li>A conexão segura HMAC é ativada na hora.</li>
+        <li>A conexão segura HMAC é ativada e persistida entre reinícios.</li>
       </ol>
+    </div>
+    <div class="mobile-pair-firewall" id="mobilePairFirewall" hidden>
+      <span id="mobilePairFirewallText">--</span>
+      <button type="button" class="ghost tiny" id="mobilePairCopyFirewall" hidden>copiar regra</button>
     </div>
     <details class="mobile-pair-manual" id="mobilePairManual" hidden>
       <summary>Se preferir, mostrar dados manuais</summary>
       <dl class="mobile-pair-facts">
-        <dt>Endereço LAN</dt><dd id="mobilePairManualUrl">--</dd>
+        <dt>Endereço ativo</dt><dd id="mobilePairManualUrl">--</dd>
         <dt>ID do aparelho</dt><dd id="mobilePairManualDevice">--</dd>
         <dt>Chave HMAC</dt><dd id="mobilePairManualSecret">--</dd>
       </dl>
     </details>
     <div class="modal-actions mobile-pair-actions">
-      <button type="button" class="ghost" id="mobilePairRevoke" hidden>desconectar</button>
-      <button type="button" class="ghost" id="mobilePairCopyLink" hidden>copiar link</button>
-      <button type="button" class="solid" id="mobilePairGenerate">gerar novo QR Code</button>
+      <button type="button" class="ghost" id="mobilePairRevoke" hidden>revogar</button>
+      <button type="button" class="ghost" id="mobilePairCopyLink" hidden>copiar link ultron://pair</button>
+      <button type="button" class="solid" id="mobilePairGenerate">gerar novo segredo</button>
     </div>
   </section>
 </div>
+
+<div class="nexus-overlay" id="nexusBackupOverlay" aria-live="assertive" hidden>
+  <div class="nexus-terminal" id="nexusTerminalLines"></div>
+</div>
+<div class="fusion-overlay" id="visionFusionOverlay" hidden></div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script type="module" src="app.js"></script>

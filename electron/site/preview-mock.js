@@ -12,6 +12,7 @@ const status = () => ({
   cpu_percent: 23, ram_percent: 58, disk_percent: 71,
   autostart_installed: true, speaking: false,
   voice_mode: 'auto', voice_live_active: false, barge_in_livre: true, active_tasks_count: 0,
+  active_control: { ativo: false, acao: '', alvo: '' },
 });
 const fila = [];
 const previewSkills = {
@@ -81,27 +82,92 @@ window.ultron = {
   unlockPin: async () => ({ unlocked: true, method: 'pin' }),
   lock: async () => ({ locked: true }),
   onSessionLocked: () => () => {},
-  personalidadeInfo: async () => ({
-    atual: { perfil: 'ultron', jeito: 'equilibrado', tratamento: 'senhor', saudacao: true,
-      usuario: { nome: '', apelido: '', idade: '', genero: '', sobre: '' } },
-    perfis: [{ id: 'ultron', rotulo: 'U.L.T.R.O.N.', tratamento: 'senhor' }],
-    jeitos: [{ id: 'equilibrado', rotulo: 'Equilibrado', descricao: 'O padrão.' }],
-  }),
-  personalidadeSalvar: async valores => ({ perfil: 'ultron', jeito: 'equilibrado',
-    tratamento: 'senhor', saudacao: true, usuario: {}, ...valores }),
+  personalidadeInfo: (() => {
+    const atual = {
+      perfil: 'ultron', jeito: 'equilibrado', tratamento: 'senhor', saudacao: true,
+      usuario: { nome: '', apelido: '', idade: '', genero: '', sobre: '' },
+    };
+    window.__mockPersonalidadeAtual = atual;
+    return async () => ({
+      atual: { ...atual },
+      perfis: [
+        { id: 'ultron', rotulo: 'U.L.T.R.O.N.', tratamento: 'senhor' },
+        { id: 'jarvis', rotulo: 'J.A.R.V.I.S.', tratamento: 'senhor' },
+        { id: 'visao', rotulo: 'V.I.S.Ã.O.', tratamento: 'senhor' },
+      ],
+      jeitos: [{ id: 'equilibrado', rotulo: 'Equilibrado', descricao: 'O padrão.' }],
+    });
+  })(),
+  personalidadeSalvar: async valores => {
+    const atual = window.__mockPersonalidadeAtual || {};
+    Object.assign(atual, valores || {});
+    return { ...atual };
+  },
   personalidadeRestaurar: async () => ({ perfil: 'ultron', jeito: 'equilibrado', tratamento: 'senhor',
     saudacao: true, usuario: {} }),
   personalidadePrevia: async () => ({ instrucao: 'Prévia local.' }),
+  synthesisInfo: async () => ({
+    activeProfile: 'ultron',
+    unlocks: { jarvis: false, visao: false },
+    lastSyncTimestamp: 0,
+  }),
+  synthesisUpdate: async data => ({
+    activeProfile: data?.activeProfile || data?.unlock || 'ultron',
+    unlocks: {
+      jarvis: data?.unlock === 'jarvis' || data?.unlock === 'visao' || data?.sync?.unlocks?.jarvis === true,
+      visao: data?.unlock === 'visao' || data?.sync?.unlocks?.visao === true,
+    },
+    lastSyncTimestamp: Date.now(),
+  }),
+  synthesisProvoke: (() => {
+    let count = 0;
+    let unlocked = false;
+    return async text => {
+      if (unlocked || !/\bjarvis\b/i.test(String(text || ''))) return { handled: false };
+      count += 1;
+      if (count === 1) return { handled: true, stage: 1, effect: 'shockwave_crimson', reply: 'Não me confunda com o mordomo do Stark.' };
+      if (count === 2) return { handled: true, stage: 2, effect: 'glitch_cobalt', reply: 'Eu já desmontei essa matriz. Pare de chamar por fantasmas.' };
+      unlocked = true;
+      return {
+        handled: true,
+        stage: 3,
+        effect: 'nexus_backup_unlock',
+        terminal_lines: [
+          '[NEXUS_BACKUP] Assinatura residual localizada...',
+          '[NEXUS_BACKUP] Recompilando matriz...',
+          '[PROTOCOLO_JARVIS] Sistemas online.',
+        ],
+        reply: 'Acredito que houve um pequeno mal-entendido, senhor. Sistemas restaurados.',
+        state: { activeProfile: 'jarvis', unlocks: { jarvis: true, visao: false }, lastSyncTimestamp: Date.now() },
+      };
+    };
+  })(),
   vozInfo: async () => ({
     vozes: [],
-    preferencias: { voz: 'pt-BR-AntonioNeural', modo: 'auto', barge_in_livre: true },
-    ativas: { id: 'pt-BR-AntonioNeural', reserva: 'pyttsx3', modo: 'auto', barge_in_livre: true, live_disponivel: true },
+    preferencias: {
+      voz: 'pt-BR-AntonioNeural',
+      modo: 'auto',
+      barge_in_livre: true,
+      vozes_nuvem: { ultron: '', jarvis: '', visao: '' },
+    },
+    ativas: {
+      id: 'pt-BR-AntonioNeural',
+      reserva: 'pyttsx3',
+      modo: 'auto',
+      barge_in_livre: true,
+      live_disponivel: true,
+      perfil: 'ultron',
+      nuvem_ativa: false,
+      nuvem_id: '',
+      nuvem_chave_configurada: false,
+    },
   }),
   vozSalvar: async valores => valores,
   vozRestaurar: async () => ({ ok: true }),
   vozTestar: async () => ({ ok: true }),
   microfoneTestar: async () => ({ ok: true }),
   tarefasListar: async () => ({ tarefas: [], ativas: 0 }),
+  telemetriaResumo: async () => ({ dias: 7, totais: { chamadas: 0, sucessos: 0, falhas: 0, rate_limits: 0, tokens_in: 0, tokens_out: 0 }, provedores: [] }),
   tarefaCancelar: async id => ({ cancelada: { id, status: 'cancelada' }, tarefas: [], ativas: 0 }),
   cofreStatus: async () => ({ itens: [] }),
   cofreGuardar: async () => ({ ok: true }),
@@ -172,6 +238,47 @@ window.ultron = {
   }),
   bloco2Salvar: async config => ({ sucesso: true, config }),
   bloco2Executar: async (acao, params) => ({ sucesso: true, acao, resultado: "simulado" }),
+  mobilePairingQr: async () => ({
+    device_id: 'ultron-mobile-preview',
+    shared_secret: 'preview_secret_token_32chars_min',
+    lan_ip: '192.168.1.50',
+    port: 8765,
+    lan_url: 'http://192.168.1.50:8765',
+    tailscale_ip: '',
+    tailscale_url: '',
+    preferred_mode: 'lan',
+    pairing_uri: 'ultron://pair?url=http://192.168.1.50:8765&device=ultron-mobile-preview&secret=preview_secret_token_32chars_min&ks=same',
+    qr_data_uri: '',
+    qr_variants: {},
+    mobile_server_running: true,
+    connection: { connected: false, device_id: null, last_seen_age_s: null, last_event: null },
+    firewall: { supported: true, configured: true, command: '' },
+  }),
+  mobilePairingStatus: async () => ({
+    configured: false,
+    devices: [],
+    lan_ip: '192.168.1.50',
+    port: 8765,
+    lan_url: 'http://192.168.1.50:8765',
+    mobile_server_running: false,
+    connection: { connected: false, device_id: null, last_seen_age_s: null, last_event: null },
+  }),
+  mobilePairingRotate: async () => ({
+    device_id: 'ultron-mobile-preview',
+    shared_secret: 'preview_secret_token_32chars_min',
+    lan_ip: '192.168.1.50',
+    port: 8765,
+    lan_url: 'http://192.168.1.50:8765',
+    pairing_uri: 'ultron://pair?url=http://192.168.1.50:8765&device=ultron-mobile-preview&secret=preview_secret_token_32chars_min&ks=same',
+    qr_data_uri: '',
+    mobile_server_running: true,
+  }),
+  mobilePairingRevoke: async () => ({ revoked: true, configured: false }),
+  mobileTelemetrySubscribe: async (action, opts = {}) => ({
+    subscribed: action === 'subscribe',
+    subscriptionId: opts?.subscriptionId || 'preview-sub-1',
+    intervalMs: Number(opts?.intervalMs) || 1000,
+  }),
 };
 /* modo ?chat: simula uma conversa de voz chegando, para ver o bat-papo */
 if (new URLSearchParams(location.search).has('chat')) {

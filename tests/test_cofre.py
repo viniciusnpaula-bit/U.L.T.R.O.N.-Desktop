@@ -127,10 +127,20 @@ class CofreTests(unittest.TestCase):
     def test_aplicar_na_config_leva_credenciais_de_servico(self):
         import config
         cofre.guardar("spotify_client_id", "id-de-teste")
-        with patch.object(config, "SPOTIFY_CLIENT_ID", "", create=True):
+        cofre.guardar("voz_nuvem_chave", "fish-key-teste")
+        with patch.object(config, "SPOTIFY_CLIENT_ID", "", create=True), \
+             patch.object(config, "VOZ_NUVEM_CHAVE", "", create=True):
             aplicadas = cofre.aplicar_na_config()["aplicadas"]
             self.assertEqual(config.SPOTIFY_CLIENT_ID, "id-de-teste")
+            self.assertEqual(config.VOZ_NUVEM_CHAVE, "fish-key-teste")
         self.assertIn("spotify_client_id", aplicadas)
+        self.assertIn("voz_nuvem_chave", aplicadas)
+
+    def test_status_inclui_fish_audio_sem_testavel(self):
+        itens = {item["nome"]: item for item in cofre.status()["itens"]}
+        self.assertIn("voz_nuvem_chave", itens)
+        self.assertFalse(itens["voz_nuvem_chave"]["testavel"])
+        self.assertEqual(itens["voz_nuvem_chave"]["link"], "https://fish.audio/app/api-keys")
 
     def test_status_informa_link_e_quais_podem_ser_testados(self):
         itens = {item["nome"]: item for item in cofre.status()["itens"]}

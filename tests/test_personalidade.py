@@ -25,11 +25,11 @@ class PersonalidadeTests(unittest.TestCase):
         self.assertEqual(atual["tratamento"], "senhor")
 
     def test_perfil_muda_tom_e_e_persistido(self):
-        personalidade.salvar({"perfil": "edith", "tratamento": "comandante"})
+        personalidade.salvar({"perfil": "visao", "tratamento": "comandante"})
         atual = personalidade.carregar()
-        self.assertEqual(atual["perfil"], "edith")
+        self.assertEqual(atual["perfil"], "visao")
         self.assertEqual(atual["tratamento"], "comandante")
-        self.assertIn("tático", atual["tom"])
+        self.assertIn("sereno", atual["tom"])
 
     def test_arquivo_corrompido_volta_ao_padrao_sem_quebrar(self):
         self.arquivo.write_text("{isso nao é json", encoding="utf-8")
@@ -65,11 +65,11 @@ class PersonalidadeTests(unittest.TestCase):
 
     def test_arquivo_antigo_migra_o_tratamento_para_o_perfil_ativo(self):
         self.arquivo.write_text(
-            json.dumps({"perfil": "edith", "tratamento": "comandante"}), encoding="utf-8")
+            json.dumps({"perfil": "visao", "tratamento": "comandante"}), encoding="utf-8")
         atual = personalidade.carregar()
-        self.assertEqual(atual["perfil"], "edith")
+        self.assertEqual(atual["perfil"], "visao")
         self.assertEqual(atual["tratamento"], "comandante")
-        self.assertEqual(atual["tratamentos"]["edith"], "comandante")
+        self.assertEqual(atual["tratamentos"]["visao"], "comandante")
         self.assertEqual(atual["tratamentos"]["ultron"], "senhor")
 
     def test_perfis_disponiveis_trazem_o_tratamento_de_cada_um(self):
@@ -244,7 +244,7 @@ class PersonalidadeTests(unittest.TestCase):
         self.assertEqual(perfis["jarvis"]["jeito"], "mordomo")
         self.assertEqual(perfis["jarvis"]["tom"], "clássico")
         self.assertEqual(perfis["visao"]["jeito"], "equilibrado")
-        self.assertEqual(perfis["edith"]["jeito"], "equilibrado")
+        self.assertNotIn("edith", perfis)
 
     def test_arquivo_legado_com_jeito_unico_migra_so_para_o_perfil_ativo(self):
         self.arquivo.write_text(

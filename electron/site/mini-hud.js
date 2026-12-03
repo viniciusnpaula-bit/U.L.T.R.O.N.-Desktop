@@ -1,15 +1,12 @@
 import { criarOrbe } from './src/orb.js';
+import { personaIdFromTheme } from './src/persona-cores.js';
+import { resolveActiveProfile } from './src/stage-modules/profile-adapter.js';
 
-/* Segundo plano do U.L.T.R.O.N.:
+/* Segundo plano adaptativo:
    - Estilo "island": Dynamic Island (Notch configurável no topo ou laterais)
    - Estilo "orb": Núcleo Solto (Orbe 3D 96px arrastável + projeção holográfica + mini palco) */
 const $ = id => document.getElementById(id);
-const TITULO_POR_TEMA = {
-  ultron: 'U.L.T.R.O.N.',
-  jarvis: 'JARVIS',
-  amber: 'VISÃO',
-  emerald: 'EDITH',
-};
+let activeProfileCfg = resolveActiveProfile('ultron');
 
 const island = $('island');
 const freeCore = $('freeCore');
@@ -17,7 +14,7 @@ const coreAnchor = $('coreAnchor');
 const coreOrbBtn = $('coreOrbBtn');
 const waves = Array.from($('islandWaves').querySelectorAll('i'));
 
-const islandOrb = criarOrbe($('hudOrb'), { modo: '2d' });
+const islandOrb = criarOrbe($('hudOrb'), { modo: '3d' });
 const freeOrb = criarOrbe($('freeOrbCanvas'), { modo: '3d' });
 
 let activeStyle = 'island';
@@ -130,7 +127,7 @@ function desarmarQuit() {
     const btn = $(id);
     if (btn) {
       btn.dataset.armed = 'false';
-      btn.title = 'Encerrar ULTRON';
+      btn.title = `Encerrar ${activeProfileCfg.shortDockLabel}`;
     }
   }
 }
@@ -141,10 +138,10 @@ function acionarQuit(btn) {
     return;
   }
   btn.dataset.armed = 'true';
-  btn.title = 'Clique novamente para encerrar o ULTRON';
+  btn.title = `Clique novamente para encerrar ${activeProfileCfg.displayName}`;
   $('ctxTag').textContent = 'SAIR';
   $('ctxText').textContent = 'Clique de novo no botão desligar para encerrar';
-  $('coreResponse').textContent = 'Clique novamente no botão desligar para encerrar o ULTRON.';
+  $('coreResponse').textContent = `Clique novamente no botão desligar para encerrar ${activeProfileCfg.displayName}.`;
   clearTimeout(quitArmTimer);
   quitArmTimer = setTimeout(desarmarQuit, 3500);
 }
@@ -300,7 +297,10 @@ const waveTimer = setInterval(() => {
 function pintar(snapshot) {
   if (!snapshot) return;
   const theme = snapshot.theme || 'ultron';
+  const persona = snapshot.persona || personaIdFromTheme(theme);
   document.documentElement.dataset.theme = theme;
+  islandOrb.definirPersona(persona);
+  freeOrb.definirPersona(persona);
 
   const nextStyle = snapshot.islandStyle === 'orb' ? 'orb' : 'island';
   if (nextStyle !== activeStyle) {
@@ -341,12 +341,15 @@ function pintar(snapshot) {
     }
   }
 
-  const titulo = TITULO_POR_TEMA[theme] || 'U.L.T.R.O.N.';
-  const wake = snapshot.wake || 'Ultron';
+  const cfg = resolveActiveProfile(snapshot.persona || theme);
+  activeProfileCfg = cfg;
+  const titulo = snapshot.displayName || cfg.displayName;
+  const wake = snapshot.wake || cfg.wakeWord;
+  const inputPh = snapshot.inputPlaceholder || cfg.inputPlaceholder;
   $('hudTitle').textContent = titulo;
   $('coreTitle').textContent = titulo;
-  $('islandInput').placeholder = `Comando rápido para ${wake}...`;
-  $('coreInput').placeholder = `Pergunte ao ${wake}...`;
+  $('islandInput').placeholder = inputPh;
+  $('coreInput').placeholder = inputPh;
 
   const online = snapshot.core === 'Online' && snapshot.api === 'Conectada';
   const paused = snapshot.paused === true;
@@ -394,7 +397,7 @@ function pintar(snapshot) {
   if ($('hudQuit').dataset.armed !== 'true') {
     if (speaking) {
       $('ctxTag').textContent = 'VOZ';
-      $('ctxText').textContent = `${titulo} falando agora...`;
+      $('ctxText').textContent = snapshot.speakingHudCaption || cfg.speakingHudCaption;
     } else if (processing) {
       $('ctxTag').textContent = 'ATIVO';
       $('ctxText').textContent = 'Processando comando...';
@@ -406,7 +409,7 @@ function pintar(snapshot) {
       $('ctxText').textContent = 'Microfone silenciado · clique em Mic para retomar';
     } else {
       $('ctxTag').textContent = 'PRONTO';
-      $('ctxText').textContent = `Diga "Ei, ${wake}" · ouvindo em segundo plano`;
+      $('ctxText').textContent = `${inputPh} · ouvindo em segundo plano`;
     }
   }
 
@@ -421,7 +424,7 @@ function pintar(snapshot) {
 
   const resp = snapshot.response && snapshot.response !== 'Indisponível'
     ? snapshot.response
-    : `Pronto ao seu lado. Diga "Ei, ${wake}".`;
+    : cfg.onlineAnnouncement;
   $('hudResponse').textContent = resp;
   if ($('coreQuit').dataset.armed !== 'true') {
     $('coreResponse').textContent = resp;

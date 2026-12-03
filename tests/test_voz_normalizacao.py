@@ -87,7 +87,6 @@ class PronunciaTtsTests(unittest.TestCase):
     def test_limpar_converte_sigla_pontuada_para_pronuncia_corrida(self):
         self.assertEqual(voz.limpar("U.L.T.R.O.N. online."), "Ultron online.")
         self.assertEqual(voz.limpar("J.A.R.V.I.S. pronto."), "Jarvis pronto.")
-        self.assertEqual(voz.limpar("E.D.I.T.H. ativa."), "Edith ativa.")
 
     def test_saudacao_perfil_ultron_nao_soletra_sigla(self):
         import tempfile

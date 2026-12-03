@@ -56,6 +56,20 @@ export class RealTransport {
           this.onEvent({ event: 'PALCO_HIDE', data: {} });
         } else if (event.type === 'task_update') {
           this.onEvent({ event: 'TASK_UPDATE', data: event.tarefa || null });
+        } else if (event.type === 'control_active') {
+          this.onEvent({ event: 'CONTROL_ACTIVE', data: event.control || null });
+        } else if (event.type === 'synthesis_event') {
+          this.onEvent({ event: 'SYNTHESIS_EVENT', data: event });
+        } else if (event.type === 'synthesis_state') {
+          this.onEvent({ event: 'SYNTHESIS_STATE', data: event });
+        } else if (event.type === 'telemetry_sample') {
+          this.onEvent({ event: 'TELEMETRY_SAMPLE', data: event.sample || event.data || event });
+        } else if (event.type === 'sfx_event') {
+          this.onEvent({ event: 'SFX_EVENT', data: event });
+        } else if (event.type === 'wake_detected') {
+          this.onEvent({ event: 'WAKE_DETECTED', data: event });
+        } else if (event.type === 'speech_end') {
+          this.onEvent({ event: 'SPEECH_END', data: event });
         }
       }
     } catch {
@@ -77,6 +91,7 @@ export class RealTransport {
   unlockInfo() { return this.bridge.unlockInfo(); }
   undoList() { return this.bridge.undoList(); }
   tarefasListar() { return this.bridge.tarefasListar ? this.bridge.tarefasListar() : Promise.resolve({ tarefas: [], ativas: 0 }); }
+  telemetriaResumo() { return this.bridge.telemetriaResumo ? this.bridge.telemetriaResumo() : Promise.resolve(null); }
   tarefaCancelar(id) { return this.bridge.tarefaCancelar ? this.bridge.tarefaCancelar(id) : Promise.resolve(null); }
   unlockHello() { return this.bridge.unlockHello(); }
   unlockPin(pin) { return this.bridge.unlockPin(pin); }
@@ -96,12 +111,22 @@ export class RealTransport {
   bloco2Status() { return this.bridge.bloco2Status ? this.bridge.bloco2Status() : Promise.resolve(null); }
   bloco2Salvar(config) { return this.bridge.bloco2Salvar ? this.bridge.bloco2Salvar(config) : Promise.resolve(null); }
   bloco2Executar(acao, params) { return this.bridge.bloco2Executar ? this.bridge.bloco2Executar(acao, params) : Promise.resolve(null); }
+  personalidadePrevia() { return this.bridge.personalidadePrevia?.(); }
+  synthesisInfo() { return this.bridge.synthesisInfo ? this.bridge.synthesisInfo() : Promise.resolve(null); }
+  synthesisUpdate(data) { return this.bridge.synthesisUpdate ? this.bridge.synthesisUpdate(data) : Promise.resolve(null); }
+  synthesisProvoke(text) { return this.bridge.synthesisProvoke ? this.bridge.synthesisProvoke(text) : Promise.resolve(null); }
+  mobilePairingQr() { return this.bridge.mobilePairingQr ? this.bridge.mobilePairingQr() : Promise.resolve(null); }
   mobilePairingStatus() { return this.bridge.mobilePairingStatus ? this.bridge.mobilePairingStatus() : Promise.resolve(null); }
   mobilePairingRotate(deviceId, killswitchSeparado) {
     return this.bridge.mobilePairingRotate ? this.bridge.mobilePairingRotate(deviceId, killswitchSeparado) : Promise.resolve(null);
   }
   mobilePairingRevoke(deviceId) {
     return this.bridge.mobilePairingRevoke ? this.bridge.mobilePairingRevoke(deviceId) : Promise.resolve(null);
+  }
+  telemetrySubscribe(action, opts) {
+    return this.bridge.mobileTelemetrySubscribe
+      ? this.bridge.mobileTelemetrySubscribe(action, opts)
+      : Promise.resolve({ subscribed: action === 'subscribe', intervalMs: 1000, fallback: true });
   }
 
   disconnect() {

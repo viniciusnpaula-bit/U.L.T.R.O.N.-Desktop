@@ -303,6 +303,12 @@ PROVEDORES = [p.strip().lower() for p in _env(
     "PROVEDORES",
     "groq,gemini,nvidia,openai,openrouter,mistral,deepseek,cerebras,together,xai",
 ).split(",") if p.strip()]
+OLLAMA_BASE_URL = _env("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+OLLAMA_MODEL = _env("OLLAMA_MODEL", "")
+OLLAMA_API_KEY = _env("OLLAMA_API_KEY", "")
+LMSTUDIO_BASE_URL = _env("LMSTUDIO_BASE_URL", "http://127.0.0.1:1234/v1")
+LMSTUDIO_MODEL = _env("LMSTUDIO_MODEL", "")
+LMSTUDIO_API_KEY = _env("LMSTUDIO_API_KEY", "")
 CHAVES = {
     "gemini": _env("GEMINI_API_KEY"),
     "groq": _env("GROQ_API_KEY"),
@@ -314,6 +320,8 @@ CHAVES = {
     "cerebras": _env("CEREBRAS_API_KEY"),
     "together": _env("TOGETHER_API_KEY"),
     "xai": _env("XAI_API_KEY"),
+    "ollama": OLLAMA_API_KEY or ("ollama" if OLLAMA_MODEL else ""),
+    "lmstudio": LMSTUDIO_API_KEY or ("lm-studio" if LMSTUDIO_MODEL else ""),
 }
 MODELOS = {
     "gemini": _env("GEMINI_MODEL", "gemini-3.5-flash"),
@@ -326,6 +334,8 @@ MODELOS = {
     "cerebras": _env("CEREBRAS_MODEL", "llama-3.3-70b"),
     "together": _env("TOGETHER_MODEL", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
     "xai": _env("XAI_MODEL", "grok-2-latest"),
+    "ollama": OLLAMA_MODEL,
+    "lmstudio": LMSTUDIO_MODEL,
 }
 MODELOS_VISAO = {
     "gemini": _env("GEMINI_VISION_MODEL", "") or MODELOS["gemini"],
@@ -347,6 +357,8 @@ URLS = {
     "cerebras": "https://api.cerebras.ai/v1",
     "together": "https://api.together.xyz/v1",
     "xai": "https://api.x.ai/v1",
+    "ollama": OLLAMA_BASE_URL,
+    "lmstudio": LMSTUDIO_BASE_URL,
 }
 VOZ = _env("VOZ", "pt-BR-AntonioNeural")
 VOZ_PITCH = _env("VOZ_PITCH", "-12Hz")
@@ -359,6 +371,9 @@ VOZ_NOTIFICACOES = (_env("VOZ_NOTIFICACOES", "1") or "1").lower() not in (
 # Voz clonada na nuvem (opcional): Fish Audio. Sem chave ou id, usa só o Edge TTS.
 VOZ_NUVEM_CHAVE = _env("VOZ_NUVEM_CHAVE")
 VOZ_NUVEM_ID = _env("VOZ_NUVEM_ID")
+VOZ_NUVEM_ID_ULTRON = _env("VOZ_NUVEM_ID_ULTRON")
+VOZ_NUVEM_ID_JARVIS = _env("VOZ_NUVEM_ID_JARVIS")
+VOZ_NUVEM_ID_VISAO = _env("VOZ_NUVEM_ID_VISAO")
 VOZ_NUVEM_MODELO = _env("VOZ_NUVEM_MODELO", "s2.1-pro-free")
 def _num_env(nome, padrao, tipo=float):
     try:
@@ -478,6 +493,10 @@ SPOTIFY_REFRESH = _env("SPOTIFY_REFRESH")
 BRIEFING_ATIVO = (_env("BRIEFING_ATIVO", "0") or "0").lower() not in (
     "0", "nao", "não", "false", "off")
 BRIEFING_HORA = _env("BRIEFING_HORA", "08:00")
+HEARTBEAT_ATIVO = (_env("HEARTBEAT_ATIVO", "1") or "1").lower() not in (
+    "0", "nao", "não", "false", "off")
+HEARTBEAT_INTERVALO_MIN = max(5, _num_env("HEARTBEAT_INTERVALO_MIN", 30, int))
+HEARTBEAT_GITHUB_REPO = (_env("HEARTBEAT_GITHUB_REPO", "") or "").strip()
 CIDADE = _env("CIDADE", "São Paulo")
 
 # U.L.T.R.O.N. Mobile (servidor HTTP LAN autenticado via HMAC-SHA256).

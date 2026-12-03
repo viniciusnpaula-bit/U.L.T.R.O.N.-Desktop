@@ -47,6 +47,9 @@ class TemperaturaRotasTests(unittest.TestCase):
         self.assertEqual(cerebro._acao_rapida("ver a temperatura do pc"), "temperatura_pc")
         self.assertEqual(cerebro._acao_rapida("como está a temperatura da cpu?"), "temperatura_pc")
         self.assertEqual(cerebro._acao_rapida("meu notebook está aquecendo?"), "temperatura_pc")
+        self.assertEqual(cerebro._acao_rapida("meu pc tá muito quente"), "temperatura_pc")
+        self.assertEqual(cerebro._acao_rapida("a gpu está esquentando demais"), "temperatura_pc")
+        self.assertEqual(cerebro._acao_rapida("qual a temperatura do computador?"), "temperatura_pc")
 
         chamadas = []
 
@@ -60,6 +63,19 @@ class TemperaturaRotasTests(unittest.TestCase):
 
         self.assertIn("54.0°C", resp)
         self.assertEqual(chamadas, [("verificar_protecao_termica", {"simular": True})])
+
+    def test_bebida_ou_comida_quente_no_computador_nao_dispara_temperatura_pc(self):
+        import cerebro
+
+        frases_nao_hardware = (
+            "Eu não quero nada como comida mesmo não, eu quero alguma coisa tipo um chocolate quente pra tocar agora mesmo enquanto eu tô no computador.",
+            "estou no computador tomando chocolate quente",
+            "quero uma receita de algo quente enquanto mexo no notebook",
+            "faz uma lista de chá quente pra beber trabalhando no pc",
+        )
+        for frase in frases_nao_hardware:
+            self.assertIsNone(cerebro._pedido_temperatura_pc(frase), frase)
+            self.assertIsNone(cerebro._acao_rapida(frase), frase)
 
     def test_info_sistema_inclui_temperatura_quando_disponivel(self):
         import ferramentas

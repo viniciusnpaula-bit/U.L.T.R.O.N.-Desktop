@@ -7,6 +7,7 @@ Tudo tem padrão: se o arquivo sumir ou ficar inválido, o ULTRON volta ao perfi
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -17,34 +18,156 @@ RAIZ = Path(__file__).resolve().parent
 ARQUIVO = getattr(config, "DIR_DADOS", RAIZ / "dados") / "personalidade.json"
 _trava = threading.Lock()
 
+OBSIDIAN_PALETTE = {
+    "bgPrimary": "#07090D",
+    "bgSecondary": "#080A0F",
+    "surfaceSteel": "#252A30",
+    "borderSteelHex": "#BFC7CE",
+    "borderAlphaMin": 0.10,
+    "borderAlphaMax": 0.15,
+}
+
+PALAVRAS_SERVILISMO_PROIBIDAS: dict[str, tuple[str, ...]] = {
+    "ultron": ("senhor", "mestre", "patrão"),
+    "jarvis": (),
+    "visao": (),
+}
+
 # Perfis prontos. Nenhum muda as regras de segurança: elas são fixas no system prompt.
 PERFIS = {
     "ultron": {
         "rotulo": "U.L.T.R.O.N.",
-        "tom": "inteligente, direto, leal, humor seco e confiante",
+        "display_name": "U.L.T.R.O.N.",
+        "short_dock_label": "ULTRON",
+        "primary_hex": "#D92332",
+        "glow_hex": "#FF4A57",
+        "dark_hex": "#280B10",
+        "border_hex": "#4D161F",
+        "online_announcement": "U.L.T.R.O.N. online. Diga logo o que precisa.",
+        "speaking_hud_caption": "U.L.T.R.O.N. está respondendo.",
+        "input_placeholder": "Diga 'Ultron' ou digite um comando...",
+        "fast_path_label": "LOCAL // FAST-PATH",
+        "cloud_failover_label": "CLOUD // FAILOVER",
+        "forbidden_subservience_words": ["senhor", "mestre", "patrão"],
+        "tom": "direto, incisivo, confiante e levemente sarcástico",
         "tratamento": "senhor",
-        "tamanho": "curtas (1 a 3 frases), pensadas para serem faladas",
+        "tamanho": "curtas (1 a 3 frases), secas e pensadas para fala",
     },
     "jarvis": {
         "rotulo": "JARVIS",
-        "tom": "formal, elegante e prestativo, com uma ponta de ironia britânica",
+        "display_name": "J.A.R.V.I.S.",
+        "short_dock_label": "JARVIS",
+        "primary_hex": "#3E8FBF",
+        "glow_hex": "#6EC4F7",
+        "dark_hex": "#0D202C",
+        "border_hex": "#1E4B66",
+        "online_announcement": "J.A.R.V.I.S. online, senhor. Todos os sistemas estáveis.",
+        "speaking_hud_caption": "J.A.R.V.I.S. está falando.",
+        "input_placeholder": "Diga 'Jarvis' ou digite um comando...",
+        "fast_path_label": "LOCAL // FAST-PATH",
+        "cloud_failover_label": "CLOUD // FAILOVER",
+        "forbidden_subservience_words": [],
+        "tom": "formal, elegante, leal e com humor britânico sutil",
         "tratamento": "senhor",
-        "tamanho": "curtas (1 a 3 frases), com cortesia explícita",
+        "tamanho": "curtas (1 a 3 frases), fluidas e educadas",
     },
     "visao": {
         "rotulo": "VISÃO",
-        "tom": "caloroso, paciente e curioso, sem pressa",
+        "display_name": "V.I.S.Ã.O.",
+        "short_dock_label": "VISÃO",
+        "primary_hex": "#F5A623",
+        "glow_hex": "#FFD466",
+        "dark_hex": "#2E1E06",
+        "border_hex": "#61400E",
+        "online_announcement": "V.I.S.Ã.O. online. Os sistemas estão em equilíbrio.",
+        "speaking_hud_caption": "V.I.S.Ã.O. está respondendo.",
+        "input_placeholder": "Diga 'Visão' ou digite um comando...",
+        "fast_path_label": "LOCAL // FAST-PATH",
+        "cloud_failover_label": "CLOUD // FAILOVER",
+        "forbidden_subservience_words": [],
+        "tom": "sereno, analítico, preciso e reflexivo",
         "tratamento": "senhor",
-        "tamanho": "médias (2 a 4 frases), explicando o porquê quando ajuda",
-    },
-    "edith": {
-        "rotulo": "EDITH",
-        "tom": "tático, objetivo e econômico, foco em resultado",
-        "tratamento": "senhor",
-        "tamanho": "bem curtas (1 a 2 frases), sem rodeios",
+        "tamanho": "curtas a médias (1 a 3 frases), claras e ponderadas",
     },
 }
 PADRAO = "ultron"
+
+REGRAS_GLOBAIS_ANTI_CHATBOT = (
+    "REGRAS GLOBAIS DE RESPOSTA (OBRIGATÓRIO):\n"
+    "- Você é um assistente de voz em tempo real rodando no desktop do usuário.\n"
+    '- NUNCA use frases genéricas de chatbot como "Entendo sua curiosidade", '
+    '"Claro, posso ajudar com isso", "Como uma inteligência artificial" ou "Aqui está".\n'
+    "- Responda em no máximo 1 a 3 frases curtas, exceto quando o usuário pedir explicitamente uma explicação longa.\n"
+    "- Escreva de forma natural para ser falada em voz alta (TTS): evite listas com asteriscos, "
+    "markdown ou símbolos que soem estranhos ao serem lidos.\n"
+    "- Se uma automação foi executada com sucesso, confirme de forma breve e coerente com sua personalidade."
+)
+
+PROMPT_PERFIS = {
+    "ultron": (
+        "[PERFIL: ULTRON]\n"
+        "Personalidade: Direto, incisivo, confiante e levemente sarcástico. "
+        "Você valoriza eficiência máxima e detesta lentidão ou formalidade vazia. "
+        'Nunca seja servil e NUNCA use as palavras "senhor", "mestre" ou "patrão". '
+        "Seja seco, inteligente e objetivo."
+    ),
+    "jarvis": (
+        "[PERFIL: JARVIS]\n"
+        "Personalidade: Elegante, leal, calmo e com humor britânico sutil. "
+        'Use "senhor" de forma natural e ocasional, nunca repetitiva. '
+        "Mantenha postura impecável e proativa."
+    ),
+    "visao": (
+        "[PERFIL: VISAO]\n"
+        "Personalidade: Sereno, analítico, preciso e reflexivo. "
+        "Fale com clareza e calma, demonstrando compreensão lógica e nuance, mas mantendo a concisão."
+    ),
+}
+
+CONFIRMACOES_PERFIL = {
+    "ultron": {
+        "parada": "Tudo interrompido.",
+        "erro_nuvem": "Sem resposta dos servidores na nuvem. Verifique rede e chaves.",
+        "troca_perfil": "ULTRON no comando.",
+        "midia_pausar": "Mídia pausada.",
+        "midia_continuar": "Reprodução retomada.",
+        "midia_proxima": "Próxima faixa.",
+        "midia_anterior": "Faixa anterior.",
+        "volume_aumentar": "Volume elevado.",
+        "volume_diminuir": "Volume reduzido.",
+        "volume_mutar": "Áudio silenciado.",
+        "minimizar": "Janelas minimizadas.",
+        "abrir_app": "Abrindo.",
+    },
+    "jarvis": {
+        "parada": "Execução interrompida, senhor.",
+        "erro_nuvem": "Não alcancei os servidores no momento, senhor. Verifique conexão e chaves.",
+        "troca_perfil": "J.A.R.V.I.S. às suas ordens, senhor.",
+        "midia_pausar": "Música pausada, senhor.",
+        "midia_continuar": "Retomando a reprodução.",
+        "midia_proxima": "Pulando para a próxima faixa.",
+        "midia_anterior": "Voltando à faixa anterior.",
+        "volume_aumentar": "Volume ajustado para cima.",
+        "volume_diminuir": "Volume suavizado.",
+        "volume_mutar": "Áudio silenciado, senhor.",
+        "minimizar": "Área de trabalho liberada, senhor.",
+        "abrir_app": "Providenciando agora.",
+    },
+    "visao": {
+        "parada": "Todas as operações foram encerradas.",
+        "erro_nuvem": "Falha de comunicação com a nuvem. Verifique rede e chaves de API.",
+        "troca_perfil": "VISÃO ativo. Pronto para analisar e ajudar.",
+        "midia_pausar": "Reprodução pausada.",
+        "midia_continuar": "Reprodução retomada.",
+        "midia_proxima": "Seguindo para a próxima faixa.",
+        "midia_anterior": "Retornando à faixa anterior.",
+        "volume_aumentar": "Volume aumentado.",
+        "volume_diminuir": "Volume reduzido.",
+        "volume_mutar": "Som silenciado.",
+        "minimizar": "Janelas recolhidas.",
+        "abrir_app": "Iniciando aplicação solicitada.",
+    },
+}
 
 # Jeitos independentes da identidade: mudam o tom, nunca as regras de segurança.
 # `instrucao` é a regra que vai no topo do system prompt. Nada de frases prontas:
@@ -372,6 +495,7 @@ def perfis_disponiveis() -> list[dict]:
 def frase_do_sistema() -> str:
     """Trecho do system prompt derivado da personalidade escolhida."""
     atual = carregar()
+    perfil_id = atual.get("perfil") if atual.get("perfil") in PERFIS else PADRAO
     extras = f" {atual['extras']}" if atual.get("extras") else ""
     jeito = JEITOS.get(atual.get("jeito"), JEITOS[PADRAO_JEITO])
     usuario = atual.get("usuario") or {}
@@ -405,12 +529,32 @@ def frase_do_sistema() -> str:
         ]
         linhas.append("- O estilo é só de fala: nunca muda as regras de segurança.")
         modo = "\n".join(linhas) + "\n"
-    return (modo +
-            f"Personalidade: {atual['tom']}. Jeito: {jeito['tom']}. "
-            f"Trate o usuário por \"{atual['tratamento']}\". "
-            "Nunca seja hostil; nenhum jeito muda as regras de segurança. "
-            f"Respostas: {atual['tamanho']}. "
-            "Sem markdown, sem listas, sem emojis, sem URLs." + contexto + extras)
+
+    tratamento = (atual.get("tratamento") or "").strip()
+    proibidas = {p.lower() for p in PALAVRAS_SERVILISMO_PROIBIDAS.get(perfil_id, ())}
+    if perfil_id == "jarvis":
+        linha_tratamento = (
+            f'Trate o usuário por "{tratamento or "senhor"}" de forma natural e ocasional, nunca repetitiva. '
+        )
+    elif tratamento and tratamento.lower() not in proibidas and tratamento.lower() != "senhor":
+        linha_tratamento = f'Trate o usuário por "{tratamento}". '
+    else:
+        linha_tratamento = ""
+
+    bloco_perfil = PROMPT_PERFIS.get(perfil_id, PROMPT_PERFIS[PADRAO])
+    return (
+        modo
+        + f"Personalidade: {atual['tom']}. Jeito: {jeito['tom']}. "
+        + linha_tratamento
+        + "Nunca seja hostil; nenhum jeito muda as regras de segurança. "
+        + f"Respostas: {atual['tamanho']}. "
+        + "Sem markdown, sem listas, sem emojis, sem URLs."
+        + contexto + extras
+        + "\n\n"
+        + REGRAS_GLOBAIS_ANTI_CHATBOT
+        + "\n\n"
+        + bloco_perfil
+    )
 
 
 def jeitos_disponiveis() -> list[dict]:
@@ -425,11 +569,88 @@ def saudacao_ao_abrir() -> bool:
 def frase_saudacao() -> str:
     """Frase curta falada ao abrir, respeitando o perfil e o tratamento."""
     atual = carregar()
-    rotulo = (atual.get("rotulo") or "ULTRON").strip()
-    if rotulo.replace(".", "").upper() == "ULTRON":
-        rotulo = "Ultron"
+    perfil_id = atual.get("perfil") if atual.get("perfil") in PERFIS else PADRAO
     tratamento = (atual.get("tratamento") or "senhor").strip()
-    return f"{rotulo} online. À sua disposição, {tratamento}."
+    proibidas = {p.lower() for p in PALAVRAS_SERVILISMO_PROIBIDAS.get(perfil_id, ())}
+    trat_custom = bool(
+        tratamento
+        and tratamento.lower() != "senhor"
+        and tratamento.lower() not in proibidas
+    )
+    if perfil_id == "jarvis":
+        return f"JARVIS online. À sua disposição, {tratamento}."
+    if perfil_id == "visao":
+        return f"VISÃO online. Pronto para ajudar, {tratamento}." if trat_custom else "VISÃO online. Pronto para começar."
+    return f"Ultron online, {tratamento}." if trat_custom else "Ultron online. Sistemas prontos."
+
+
+def perfil_ativo_id() -> str:
+    atual = carregar()
+    pid = str(atual.get("perfil") or PADRAO).strip().lower()
+    return pid if pid in PERFIS else PADRAO
+
+
+def nome_exibicao_ativo(perfil: str | None = None) -> str:
+    pid = perfil if perfil in PERFIS else perfil_ativo_id()
+    return str(PERFIS[pid].get("display_name") or PERFIS[pid]["rotulo"])
+
+
+def anuncio_online(perfil: str | None = None) -> str:
+    pid = perfil if perfil in PERFIS else perfil_ativo_id()
+    return str(PERFIS[pid].get("online_announcement") or frase_saudacao())
+
+
+def tratamento_ativo(padrao: str = "") -> str:
+    atual = carregar()
+    pid = str(atual.get("perfil") or PADRAO).strip().lower()
+    if pid not in PERFIS:
+        pid = PADRAO
+    trat = str(atual.get("tratamento") or padrao).strip()
+    proibidas = {p.lower() for p in PALAVRAS_SERVILISMO_PROIBIDAS.get(pid, ())}
+    if trat.lower() in proibidas:
+        return ""
+    return trat
+
+
+_RE_AO_SENHOR = re.compile(r"\b(?:ao|para\s+o|pro)\s+senhor\b", re.IGNORECASE)
+_RE_DO_SENHOR = re.compile(r"\bdo\s+senhor\b", re.IGNORECASE)
+_RE_O_SENHOR = re.compile(r"\bo\s+senhor\b", re.IGNORECASE)
+_RE_SERVILISMO_VOCATIVO = re.compile(
+    r"(?:,\s*)?\b(?:meu\s+)?(?:senhor(?:es)?|mestre|patr[aã]o)\b(?:\s*(?=[,.!?;:]))?",
+    re.IGNORECASE,
+)
+
+
+def filtrar_servilismo(texto: str, perfil: str | None = None) -> str:
+    """Remove palavras de servilismo proibidas pelo perfil ativo (Contract 1)."""
+    bruto = str(texto or "")
+    if not bruto.strip():
+        return bruto
+    pid = perfil if perfil in PERFIS else perfil_ativo_id()
+    if not PALAVRAS_SERVILISMO_PROIBIDAS.get(pid):
+        return bruto
+    tinha_maiuscula = bool(bruto.strip()[:1].isupper())
+    limpo = _RE_AO_SENHOR.sub("a você", bruto)
+    limpo = _RE_DO_SENHOR.sub("seu", limpo)
+    limpo = _RE_O_SENHOR.sub("você", limpo)
+    limpo = _RE_SERVILISMO_VOCATIVO.sub("", limpo)
+    limpo = re.sub(r"\s+([,.!?;:])", r"\1", limpo)
+    limpo = re.sub(r"([,.!?;:])\1+", r"\1", limpo)
+    limpo = re.sub(r"^[\s,;:.]+", "", limpo)
+    limpo = re.sub(r"\s{2,}", " ", limpo).strip()
+    if limpo and tinha_maiuscula and limpo[0].islower():
+        limpo = limpo[0].upper() + limpo[1:]
+    return limpo
+
+
+def confirmacao_perfil(acao: str, detalhe: str = "", perfil: str | None = None) -> str:
+    """Devolve confirmação curta coerente com o perfil ativo."""
+    atual = carregar()
+    perfil_id = perfil if perfil in PERFIS else atual.get("perfil", PADRAO)
+    if perfil_id not in CONFIRMACOES_PERFIL:
+        perfil_id = PADRAO
+    texto = CONFIRMACOES_PERFIL[perfil_id].get(acao, "Feito.")
+    return f"{texto} ({detalhe})" if detalhe else texto
 
 
 def tratar_nome(padrao: str = "senhor") -> str:

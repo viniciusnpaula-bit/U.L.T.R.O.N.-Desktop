@@ -1113,9 +1113,11 @@ def _cls_tecla(teclas, **_):
             classificar=lambda **_: Classificacao(MEDIO, "input.digitar", True,
                                                   resumo="digitar um texto na janela ativa"))
 def digitar_texto(texto: str):
+    import navegador
     import pyperclip
-    pyperclip.copy(texto)
-    _pag().hotkey("ctrl", "v")
+    with navegador.controle_ativo("ui.digitar", str(texto or "")[:40]):
+        pyperclip.copy(texto)
+        _pag().hotkey("ctrl", "v")
     return "Texto digitado."
 
 
@@ -1125,7 +1127,9 @@ def digitar_texto(texto: str):
 def pressionar_tecla(teclas: str):
     if "+".join(t.strip() for t in teclas.lower().split("+")) == "alt+f4":
         return "Não enviei Alt+F4 porque ele fecha a janela ativa. Use fechar_aplicativo com o nome do aplicativo."
-    _pag().hotkey(*[t.strip() for t in teclas.lower().split("+")])
+    import navegador
+    with navegador.controle_ativo("ui.tecla", str(teclas or "")[:40]):
+        _pag().hotkey(*[t.strip() for t in teclas.lower().split("+")])
     return "Feito."
 
 
@@ -1133,7 +1137,9 @@ def pressionar_tecla(teclas: str):
             classificar=lambda x=0, y=0, **_: Classificacao(MEDIO, "input.clicar", True,
                                                             resumo=f"clicar na posição {x}, {y} da tela"))
 def clicar(x: int, y: int):
-    _pag().click(int(x), int(y))
+    import navegador
+    with navegador.controle_ativo("ui.clicar", f"{x},{y}"):
+        _pag().click(int(x), int(y))
     return "Clique feito."
 
 
@@ -1146,7 +1152,9 @@ def clicar(x: int, y: int):
 def ver_tela(pergunta: str = "Descreva o que está aparecendo na tela."):
     import io
     import cerebro
-    img = _pag().screenshot().convert("RGB")
+    import navegador
+    with navegador.controle_ativo("ui.ver_tela", str(pergunta or "")[:60]):
+        img = _pag().screenshot().convert("RGB")
     img.thumbnail((1280, 1280))
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=70)
@@ -1176,7 +1184,9 @@ def ler_texto_tela(regiao: str = ""):
                 "usa a IA na nuvem, com confirmação.")
     try:
         from PIL import Image
-        img = _pag().screenshot().convert("RGB")
+        import navegador
+        with navegador.controle_ativo("ui.ocr", str(regiao or "tela")[:40]):
+            img = _pag().screenshot().convert("RGB")
         if regiao:
             partes = [int(p) for p in str(regiao).replace(" ", "").split(",") if p]
             if len(partes) == 4:
@@ -1218,7 +1228,9 @@ def localizar_na_tela(texto: str):
                 "(pip install pytesseract). Nada foi clicado.")
     try:
         from PIL import Image
-        img = _pag().screenshot().convert("RGB")
+        import navegador
+        with navegador.controle_ativo("ui.localizar", str(texto or "")[:40]):
+            img = _pag().screenshot().convert("RGB")
         dados = pytesseract.image_to_data(img, lang="por+eng", output_type=pytesseract.Output.DICT)
         for indice, palavra in enumerate(dados.get("text", [])):
             if alvo in (palavra or "").lower():
@@ -1237,7 +1249,9 @@ def localizar_na_tela(texto: str):
             classificar=lambda x=0, y=0, **_k: Classificacao(MEDIO, "tela.clicar_localizado", True,
                                                             resumo=f"clicar em ({x},{y}) na sua tela"))
 def clicar_em_texto(x: int, y: int):
-    return clicar(x, y)
+    import navegador
+    with navegador.controle_ativo("ui.clicar_texto", f"{x},{y}"):
+        return clicar(x, y)
 
 
 # ---------- webcam (opcional, desligada por padrão) ----------
@@ -1733,7 +1747,9 @@ def rolar_tela(quantidade: int):
         return "Preciso de um número de cliques de roda."
     if passos == 0:
         return "Nada a rolar."
-    _pag().scroll(passos)
+    import navegador
+    with navegador.controle_ativo("ui.rolar", str(passos)):
+        _pag().scroll(passos)
     return f"Rolei {abs(passos)} clique(s) de roda para {'cima' if passos > 0 else 'baixo'}."
 
 
@@ -1748,7 +1764,9 @@ def ajustar_zoom(acao: str):
     teclas = {"mais": "=", "aumentar": "=", "menos": "-", "diminuir": "-", "normal": "0", "padrao": "0"}
     if escolha not in teclas:
         return "Use 'mais', 'menos' ou 'normal'."
-    _pag().hotkey("ctrl", teclas[escolha])
+    import navegador
+    with navegador.controle_ativo("ui.zoom", escolha):
+        _pag().hotkey("ctrl", teclas[escolha])
     return {"=": "Zoom aumentado.", "-": "Zoom diminuído.", "0": "Zoom voltou ao normal."}[teclas[escolha]]
 
 
@@ -2621,6 +2639,8 @@ _CELULAR_CONTROLAR_MAP = {
     "midia": ("MEDIA", lambda v: {"action": v}),
     "vibrar": ("VIBRATE", lambda v: {"durationMs": v} if str(v or "").strip() else {"durationMs": 280}),
     "nota": ("NOTE", lambda v: {"text": v}),
+    "skill": ("RUN_SKILL", lambda v: {"skill": v}),
+    "permutar_fone": ("HEADSET_HANDOFF", lambda v: {"direction": v or "auto"}),
 }
 
 _CELULAR_CONSULTAR_MAP = {
@@ -2629,6 +2649,7 @@ _CELULAR_CONSULTAR_MAP = {
     "mensagens": ("READ_MESSAGES", lambda _d: {}),
     "status": ("DEVICE_STATUS", lambda _d: {}),
     "ping": ("PING", lambda _d: {}),
+    "skills": ("LIST_SKILLS", lambda _d: {}),
 }
 
 _CELULAR_SENSIVEL_MAP = {
@@ -2636,6 +2657,11 @@ _CELULAR_SENSIVEL_MAP = {
     "sms": ("SMS", lambda dest, cont: {"target": dest, "text": cont}),
     "responder": ("REPLY_MESSAGE", lambda dest, cont: {"target": dest, "text": cont}),
     "ligar": ("DIAL", lambda dest, _cont: {"number": dest}),
+    "ligar_direto": ("CALL_PHONE", lambda dest, _cont: {"target": dest}),
+    "chamada_whatsapp": (
+        "WHATSAPP_CALL",
+        lambda dest, cont: {"target": dest, "video": str(cont or "").strip().lower() in ("video", "vídeo", "true", "1")},
+    ),
     "criar_evento": ("CREATE_EVENT", lambda dest, cont: {"title": dest, "start": cont}),
 }
 
@@ -2871,3 +2897,184 @@ def cancelar_tarefa(task_id: str) -> str:
     except LookupError:
         return f"Tarefa '{task_id}' não encontrada."
     return f"Tarefa {info['id']} cancelada ({info['objetivo']})."
+
+
+def _classificar_worktree_dev(
+    objetivo: str = "",
+    repositorio: str = "",
+    runner: str = "pytest",
+    agente_cli: str = "",
+) -> Classificacao:
+    import worktree_adapter
+    if not str(objetivo or "").strip():
+        return Classificacao(MEDIO, "dev.worktree", negar="objetivo_vazio")
+    r = str(runner or "pytest").strip().lower()
+    if r not in worktree_adapter.COMANDOS_TESTE_PERMITIDOS:
+        return Classificacao(MEDIO, "dev.worktree", negar=f"runner_nao_permitido:{r[:24]}")
+    ag = str(agente_cli or "").strip().lower()
+    if ag and ag not in worktree_adapter.AGENTES_CLI_PERMITIDOS:
+        return Classificacao(MEDIO, "dev.worktree", negar=f"agente_cli_nao_permitido:{ag[:24]}")
+    alvo = str(repositorio or config.BASE).strip()
+    if _protegido(alvo):
+        return Classificacao(MEDIO, "dev.worktree", na_allowlist=False, negar="outside_allowlist")
+    return Classificacao(MEDIO, "dev.worktree", na_allowlist=True, resumo=f"preparar worktree isolado ({r})")
+
+
+@ferramenta(
+    "Prepara um git worktree isolado em branch dedicada, executa opcionalmente um agente CLI da allowlist "
+    "e verificações permitidas (pytest, npm_test ou flutter_test), devolvendo o diff para revisão humana sem tocar a branch principal.",
+    params={
+        "objetivo": "Descrição da tarefa ou bug a verificar",
+        "repositorio": "Caminho do repositório Git (vazio = repositório atual do ULTRON)",
+        "runner": "Suíte permitida: 'pytest', 'npm_test' ou 'flutter_test'",
+        "agente_cli": "Opcional: claude, codex, gemini, opencode ou ollama",
+    },
+    risco=MEDIO,
+    classificar=_classificar_worktree_dev,
+)
+def preparar_worktree_dev(
+    objetivo: str,
+    repositorio: str = "",
+    runner: str = "pytest",
+    agente_cli: str = "",
+) -> str:
+    import agentes
+    res = agentes.executar_dev_worktree(
+        objetivo,
+        repo_path=repositorio or str(config.BASE),
+        runner=runner,
+        agente_cli=agente_cli,
+        manter_worktree=False,
+    )
+    return res.get("relatorio_md") or res.get("resumo") or "Worktree verificado."
+
+
+@ferramenta(
+    "Gera e hospeda um Mini-App HTML isolado em sandbox efêmero com prévia progressiva no palco "
+    "(exige confirmação/PIN e porta privada LAN/Tailscale).",
+    params={
+        "title": "Título do Mini-App",
+        "spec": "Especificação curta",
+        "source_code": "Código HTML completo (opcional)",
+        "runtime": "Apenas 'html'",
+        "ttl_seconds": "TTL em segundos (60 a 3600, padrão 900)",
+    },
+    risco=ALTO,
+    classificar=lambda title="", runtime="html", **_: Classificacao(
+        ALTO,
+        "miniapp.criar",
+        na_allowlist=(str(runtime or "html").strip().lower() == "html" and bool(str(title or "").strip())),
+        negar=("runtime_nao_suportado" if str(runtime or "html").strip().lower() != "html" else (None if str(title or "").strip() else "titulo_vazio")),
+        resumo=f"criar mini-app isolado '{str(title)[:40]}'",
+    ),
+)
+def create_mini_app(
+    title: str,
+    spec: str = "",
+    source_code: str = "",
+    runtime: str = "html",
+    ttl_seconds: int = 900,
+) -> str:
+    import mini_app_sandbox
+    import palco
+
+    progresso = palco.atualizar_mini_app(
+        None,
+        title,
+        etapa="preparando sandbox",
+        codigo_parcial=source_code[:2000],
+        concluido=False,
+    )
+    pid = progresso.get("id") if isinstance(progresso, dict) else None
+    criado = mini_app_sandbox.criar_mini_app({
+        "title": title,
+        "spec": spec,
+        "source_code": source_code,
+        "runtime": runtime,
+        "ttl_seconds": ttl_seconds,
+    })
+    data = criado["data"]
+    url_base = data["url"].split("?", 1)[0]
+    palco.atualizar_mini_app(
+        pid,
+        title,
+        etapa="sandbox ativo",
+        codigo_parcial=source_code,
+        url_sandbox=data["url"],
+        concluido=True,
+    )
+    return (
+        f"Mini-App '{title}' ativo em sandbox ({data['sandbox_id']}) · "
+        f"endpoint {url_base} · TTL {data['ttl_seconds']}s."
+    )
+
+
+@ferramenta(
+    "Lista notas do cofre Obsidian cujo prazo OKF (stale_after) venceu e precisam de revisão humana.",
+    risco=BAIXO,
+    classificar=lambda: Classificacao(BAIXO, "obsidian.okf", resumo="verificar notas vencidas no cofre Obsidian"),
+)
+def obsidian_okf_status() -> str:
+    if not obsidian.ativo():
+        return "A integração com o Obsidian está desativada."
+    vencidas = obsidian.notas_vencidas(limite=15)
+    if not vencidas:
+        return "Nenhuma nota vencida no cofre Obsidian."
+    linhas = [
+        f"- {n['titulo']} ({n['nota']}): venceu em {n['vence_em']}"
+        for n in vencidas
+    ]
+    return "Notas precisando revisão (OKF):\n" + "\n".join(linhas)
+
+
+@ferramenta(
+    "Mostra o resumo local de telemetria das chamadas de IA por provedor (chamadas, tokens, latência média e rate-limits).",
+    params={"dias": "Janela de dias para o resumo (1 a 365, padrão 7)"},
+    risco=BAIXO,
+    classificar=lambda dias=7: Classificacao(BAIXO, "telemetria.ler", resumo="consultar telemetria de provedores de IA"),
+)
+def resumo_telemetria_ia(dias: int = 7) -> str:
+    import telemetria
+    dados = telemetria.resumo(dias=dias)
+    tot = dados["totais"]
+    if tot["chamadas"] == 0:
+        return f"Nenhuma chamada de IA registrada nos últimos {dados['dias']} dia(s)."
+    linhas = [
+        f"Últimos {dados['dias']} dia(s): {tot['chamadas']} chamadas "
+        f"({tot['sucessos']} ok, {tot['falhas']} falhas, {tot['rate_limits']} rate-limits) · "
+        f"tokens {tot['tokens_in']} in / {tot['tokens_out']} out."
+    ]
+    for p in dados["provedores"]:
+        linhas.append(
+            f"- {p['provedor']}: {p['chamadas']}x, {p['latencia_media_ms']} ms, "
+            f"tokens {p['tokens_in']}+{p['tokens_out']}, 429={p['rate_limits']}"
+        )
+    for m in (dados.get("modelos") or [])[:6]:
+        linhas.append(
+            f"  • {m['provedor']}/{m['modelo']}: {m['chamadas']}x, "
+            f"{m['latencia_media_ms']} ms, 429={m['rate_limits']}"
+        )
+    return "\n".join(linhas)
+
+
+@ferramenta(
+    "Permuta a conexão do headset dual-mode (Attack Shark L30 Pro) entre o dongle 2.4GHz do PC e o Bluetooth do celular pareado, com continuidade via Spotify Connect.",
+    params={
+        "direcao": "Direção da permutação: 'auto' (padrão), 'to_mobile' (PC -> celular) ou 'to_desktop' (celular -> PC)",
+        "headset": "Nome do headset (padrão 'Attack Shark L30 Pro')",
+    },
+    risco=BAIXO,
+    classificar=lambda direcao="auto", headset="Attack Shark L30 Pro": Classificacao(
+        BAIXO,
+        "audio.permutacao_fone",
+        resumo=f"permutar conexão do fone ({str(direcao or 'auto')[:20]})",
+    ),
+)
+def permutacao_do_fone(direcao: str = "auto", headset: str = "Attack Shark L30 Pro") -> str:
+    import headset_handoff
+    res = headset_handoff.executar_permutacao(
+        direction=direcao,
+        headset=headset,
+        origem="desktop",
+    )
+    return str(res.get("message") or "Permutação do fone executada.")

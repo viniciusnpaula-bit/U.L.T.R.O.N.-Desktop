@@ -44,8 +44,10 @@ _GET_ROUTES = {
     _PREFIX + "agenda",
     _PREFIX + "personalidade",
     _PREFIX + "personalidade/previa",
+    _PREFIX + "synthesis",
     _PREFIX + "skills",
     _PREFIX + "tarefas",
+    _PREFIX + "telemetria",
     _PREFIX + "update",
     _PREFIX + "update/check",
     _PREFIX + "undo",
@@ -53,6 +55,7 @@ _GET_ROUTES = {
     _PREFIX + "bloco1",
     _PREFIX + "bloco2",
     _PREFIX + "mobile/pairing",
+    _PREFIX + "mobile/pairing/qr",
 }
 
 
@@ -255,10 +258,14 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                     self._send(200, runtime.personalidade_info())
                 elif path == _PREFIX + "personalidade/previa":
                     self._send(200, runtime.personalidade_previa())
+                elif path == _PREFIX + "synthesis":
+                    self._send(200, runtime.synthesis_info())
                 elif path == _PREFIX + "skills":
                     self._send(200, runtime.skills_listar())
                 elif path == _PREFIX + "tarefas":
                     self._send(200, runtime.tarefas_listar())
+                elif path == _PREFIX + "telemetria":
+                    self._send(200, runtime.telemetria_resumo())
                 elif path == _PREFIX + "update":
                     self._send(200, runtime.update_info())
                 elif path == _PREFIX + "update/check":
@@ -274,6 +281,13 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                     self._send(200, runtime.obter_estado_bloco2())
                 elif path == _PREFIX + "mobile/pairing":
                     self._send(200, runtime.mobile_pairing_status())
+                elif path == _PREFIX + "mobile/pairing/qr":
+                    try:
+                        self._send(200, runtime.mobile_pairing_qr())
+                    except ValueError as erro:
+                        self._send(409, {"error": "no_reachable_ip", "message": str(erro)})
+                elif path == _PREFIX + "mobile/telemetry":
+                    self._send(200, runtime.mobile_telemetry_info())
                 else:
                     self._send(404, {"error": "not_found"})
             except Exception:
@@ -376,7 +390,7 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         return
                     self._send(200, runtime.fechar_palco())
                 elif path == _PREFIX + "voz":
-                    if set(body) - {"voz", "pitch", "rate", "modo", "barge_in_livre"}:
+                    if set(body) - {"voz", "pitch", "rate", "modo", "barge_in_livre", "vozes_nuvem"}:
                         self._send(400, {"error": "invalid_voz_payload"})
                         return
                     if "modo" in body and (not isinstance(body["modo"], str) or body["modo"].strip().lower() not in {"auto", "live", "classico"}):
@@ -385,7 +399,19 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                     if "barge_in_livre" in body and type(body["barge_in_livre"]) is not bool:
                         self._send(400, {"error": "invalid_voz_payload"})
                         return
-                    self._send(200, runtime.voz_salvar(body))
+                    if "vozes_nuvem" in body:
+                        nuvem = body["vozes_nuvem"]
+                        if (
+                            not isinstance(nuvem, dict)
+                            or set(nuvem) - {"ultron", "jarvis", "visao"}
+                            or any(not isinstance(v, str) or len(v) > 128 or any(c.isspace() for c in v.strip()) for v in nuvem.values())
+                        ):
+                            self._send(400, {"error": "invalid_voz_payload"})
+                            return
+                    try:
+                        self._send(200, runtime.voz_salvar(body))
+                    except ValueError:
+                        self._send(400, {"error": "invalid_voz_payload"})
                 elif path == _PREFIX + "tarefas/cancelar":
                     if set(body) != {"id"} or not isinstance(body.get("id"), str) or not _TAREFA_ID.fullmatch(body["id"]):
                         self._send(400, {"error": "invalid_task_payload"})
@@ -394,6 +420,23 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         self._send(200, runtime.tarefa_cancelar(body["id"]))
                     except LookupError:
                         self._send(404, {"error": "task_not_found"})
+                elif path == _PREFIX + "tarefas/aprovar":
+                    if (
+                        set(body) != {"id", "aprovada"}
+                        or not isinstance(body.get("id"), str)
+                        or not _TAREFA_ID.fullmatch(body["id"])
+                        or type(body.get("aprovada")) is not bool
+                    ):
+                        self._send(400, {"error": "invalid_task_approval_payload"})
+                        return
+                    try:
+                        self._send(200, runtime.tarefa_aprovar(body["id"], body["aprovada"]))
+                    except PermissionError:
+                        self._send(403, {"error": "session_locked"})
+                    except LookupError:
+                        self._send(404, {"error": "task_not_found"})
+                    except RuntimeError:
+                        self._send(409, {"error": "task_not_awaiting_approval"})
                 elif path == _PREFIX + "voz/restaurar":
                     if body:
                         self._send(400, {"error": "empty_payload_required"})
@@ -468,6 +511,35 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         self._send(400, {"error": "empty_payload_required"})
                         return
                     self._send(200, runtime.personalidade_restaurar())
+                elif path == _PREFIX + "synthesis":
+                    permitido_sync = {"unlock", "activeProfile", "activate", "sync", "reset_provoke", "konami_fusion"}
+                    if set(body) - permitido_sync:
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    if "konami_fusion" in body and type(body["konami_fusion"]) is not bool:
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    if "unlock" in body and (not isinstance(body["unlock"], str) or body["unlock"].strip().lower() not in {"jarvis", "visao"}):
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    if "activeProfile" in body and (not isinstance(body["activeProfile"], str) or body["activeProfile"].strip().lower() not in {"ultron", "jarvis", "visao"}):
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    if "activate" in body and type(body["activate"]) is not bool:
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    if "reset_provoke" in body and type(body["reset_provoke"]) is not bool:
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    if "sync" in body and not isinstance(body["sync"], dict):
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    self._send(200, runtime.synthesis_update(body))
+                elif path == _PREFIX + "synthesis/provoke":
+                    if set(body) != {"text"} or not isinstance(body.get("text"), str) or len(body["text"]) > _MAX_COMMAND:
+                        self._send(400, {"error": "invalid_synthesis_payload"})
+                        return
+                    self._send(200, runtime.synthesis_provoke(body["text"]))
                 elif path == _PREFIX + "skills/approve":
                     if set(body) != {"nome"} or not isinstance(body.get("nome"), str):
                         self._send(400, {"error": "invalid_skills_payload"})
@@ -563,7 +635,10 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                     if type(ks_sep) is not bool:
                         self._send(400, {"error": "invalid_mobile_pairing_payload"})
                         return
-                    self._send(200, runtime.mobile_pairing_rotate(device_id=device_id, killswitch_separado=ks_sep))
+                    try:
+                        self._send(200, runtime.mobile_pairing_rotate(device_id=device_id, killswitch_separado=ks_sep))
+                    except ValueError as erro:
+                        self._send(409, {"error": "no_reachable_ip", "message": str(erro)})
                 elif path == _PREFIX + "mobile/pairing/revoke":
                     if set(body) - {"device_id"}:
                         self._send(400, {"error": "invalid_mobile_pairing_payload"})
@@ -573,6 +648,24 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         self._send(400, {"error": "invalid_mobile_pairing_payload"})
                         return
                     self._send(200, runtime.mobile_pairing_revoke(device_id=device_id))
+                elif path == _PREFIX + "mobile/telemetry/subscribe":
+                    allowed = {"action", "device_id", "intervalMs", "reason"}
+                    if set(body) - allowed or body.get("action") not in {"subscribe", "unsubscribe"}:
+                        self._send(400, {"error": "invalid_telemetry_subscribe_payload"})
+                        return
+                    self._send(
+                        200,
+                        runtime.mobile_telemetry_subscribe(
+                            body["action"],
+                            device_id=body.get("device_id"),
+                            interval_ms=int(body.get("intervalMs") or 1000),
+                            reason=str(body.get("reason") or "manual"),
+                        ),
+                    )
+                elif path == _PREFIX + "mobile/island":
+                    self._send(200, runtime.mobile_island_push(body))
+                elif path == _PREFIX + "mobile/md_sync":
+                    self._send(200, runtime.mobile_md_sync(body))
                 elif path == _PREFIX + "shutdown":
                     if body:
                         self._send(400, {"error": "empty_payload_required"})

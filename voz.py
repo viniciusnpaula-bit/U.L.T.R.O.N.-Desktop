@@ -188,7 +188,7 @@ def parar_fala():
 _SIGLAS_FALADAS = (
     (re.compile(r"\bU\.\s*L\.\s*T\.\s*R\.\s*O\.\s*N\.?", re.IGNORECASE), "Ultron"),
     (re.compile(r"\bJ\.\s*A\.\s*R\.\s*V\.\s*I\.\s*S\.?", re.IGNORECASE), "Jarvis"),
-    (re.compile(r"\bE\.\s*D\.\s*I\.\s*T\.\s*H\.?", re.IGNORECASE), "Edith"),
+    (re.compile(r"\bV\.\s*I\.\s*S\.\s*[ÃA]\.\s*O\.?", re.IGNORECASE), "Visão"),
 )
 
 
@@ -201,17 +201,52 @@ def limpar(texto):
 
 
 _URL_VOZ_NUVEM = "https://api.fish.audio/v1/tts"
+PERFIS_VOZ_NUVEM = ("ultron", "jarvis", "visao")
+_ATTR_VOZ_NUVEM_PERFIL = {
+    "ultron": "VOZ_NUVEM_ID_ULTRON",
+    "jarvis": "VOZ_NUVEM_ID_JARVIS",
+    "visao": "VOZ_NUVEM_ID_VISAO",
+}
+_VOZ_NUVEM_IDS_ENV = {
+    p: str(getattr(config, attr, "") or "").strip()
+    for p, attr in _ATTR_VOZ_NUVEM_PERFIL.items()
+}
+
+
+def _perfil_ativo() -> str:
+    try:
+        import personalidade
+        perfil = str((personalidade.carregar() or {}).get("perfil") or "").strip().lower()
+        if perfil in PERFIS_VOZ_NUVEM:
+            return perfil
+    except Exception:
+        pass
+    return "ultron"
+
+
+def id_voz_nuvem_ativo(perfil: str | None = None) -> str:
+    """Resolve o reference_id do Fish Audio conforme a personalidade ativa."""
+    chave = str(perfil or _perfil_ativo()).strip().lower()
+    attr = _ATTR_VOZ_NUVEM_PERFIL.get(chave)
+    if attr:
+        especifico = str(getattr(config, attr, "") or "").strip()
+        if especifico:
+            return especifico
+    return str(getattr(config, "VOZ_NUVEM_ID", "") or "").strip()
 
 
 def _sintetizar_nuvem(texto, arquivo):
     """Voz clonada no Fish Audio. Levanta exceção para o chamador cair no Edge."""
     import requests
+    reference_id = id_voz_nuvem_ativo()
+    if not reference_id:
+        raise ValueError("ID de voz na nuvem não configurado")
     resposta = requests.post(
         _URL_VOZ_NUVEM,
         headers={"Authorization": f"Bearer {config.VOZ_NUVEM_CHAVE}",
                  "Content-Type": "application/json",
                  "model": config.VOZ_NUVEM_MODELO},
-        json={"text": texto, "reference_id": config.VOZ_NUVEM_ID, "format": "mp3"},
+        json={"text": texto, "reference_id": reference_id, "format": "mp3"},
         timeout=15,
     )
     resposta.raise_for_status()
@@ -221,7 +256,7 @@ def _sintetizar_nuvem(texto, arquivo):
 
 
 async def _sintetizar(texto, arquivo, emocao=registro.NEUTRO):
-    if config.VOZ_NUVEM_CHAVE and config.VOZ_NUVEM_ID:
+    if config.VOZ_NUVEM_CHAVE and id_voz_nuvem_ativo():
         try:
             _sintetizar_nuvem(texto, arquivo)
             return
@@ -439,9 +474,18 @@ def falar_partes(partes, eco=0.3):
         _interrompido.clear()
         t0 = time.perf_counter()
         base = os.path.join(tempfile.gettempdir(), f"ultron_{os.getpid()}_{uuid.uuid4().hex[:6]}")
-        fila, parou = queue.Queue(), threading.Event()
+        fila, parou = queue.Queue(maxsize=4), threading.Event()
         completo = []
         tom = {"nome": registro.NEUTRO, "decidido": False}
+
+        def _enfileirar(item_fila):
+            while not parou.is_set() and not _parar.is_set():
+                try:
+                    fila.put(item_fila, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def produzir():
             indice = 0
@@ -454,6 +498,11 @@ def falar_partes(partes, eco=0.3):
                     if parou.is_set() or _parar.is_set():
                         break
                     for frase in _frases(str(bruto or "").strip()):
+                        try:
+                            import personalidade
+                            frase = personalidade.filtrar_servilismo(frase)
+                        except Exception:
+                            pass
                         if not frase.strip():
                             continue
                         completo.append(frase)
@@ -469,11 +518,15 @@ def falar_partes(partes, eco=0.3):
                                     if f_rest.strip():
                                         completo.append(f_rest)
                                         pendentes.append(f_rest)
-                            fila.put((None, " ".join(pendentes)))
+                            _enfileirar((None, " ".join(pendentes)))
                             return
-                        fila.put((arq, frase))
+                        if not _enfileirar((arq, frase)):
+                            return
             finally:
-                fila.put(None)
+                try:
+                    fila.put(None, timeout=0.2)
+                except queue.Full:
+                    pass
 
         threading.Thread(target=produzir, daemon=True).start()
         primeira = True
@@ -528,8 +581,20 @@ def testar_microfone(segundos=1.5):
         return {"ok": False, "erro": ERROS["sem_microfone"], "detalhe": type(e).__name__, "nivel": 0}
 
 
-def testar_voz(texto="ULTRON, testes de voz concluídos."):
-    """Fala uma frase curta com a voz configurada (usa a reserva se a online falhar)."""
+def testar_voz(texto=None):
+    """Fala uma frase curta com a voz configurada para o perfil ativo (usa reserva se offline)."""
+    if not texto:
+        try:
+            import personalidade
+            rotulo = (personalidade.carregar().get("rotulo") or "U.L.T.R.O.N.").strip()
+            limpo = rotulo.replace(".", "").upper()
+            if limpo == "ULTRON":
+                rotulo = "Ultron"
+            elif limpo in ("VISÃO", "VISAO"):
+                rotulo = "Visão"
+        except Exception:
+            rotulo = "Assistente"
+        texto = f"{rotulo}, testes de voz concluídos."
     try:
         falar(texto, eco=0)
         return {"ok": True, "voz": voz_ativa()}
@@ -539,6 +604,11 @@ def testar_voz(texto="ULTRON, testes de voz concluídos."):
 
 
 def falar(texto, eco=0.5, emocao=registro.NEUTRO):
+    try:
+        import personalidade
+        texto = personalidade.filtrar_servilismo(str(texto or ""))
+    except Exception:
+        pass
     texto = limpar(texto)
     if not texto:
         return
@@ -609,16 +679,6 @@ ERROS = {
     "calibracao": "Não consegui medir o ruído do ambiente. Vou seguir com o limiar padrão.",
 }
 
-try:   # preferências salvas vencem o .env, mas nunca quebram a inicialização
-    _pref = preferencias()
-    config.VOZ, config.VOZ_PITCH, config.VOZ_RATE = _pref["voz"], _pref["pitch"], _pref["rate"]
-    if _pref.get("modo") in ("auto", "live", "classico"):
-        config.VOZ_MODO = _pref["modo"]
-    if isinstance(_pref.get("barge_in_livre"), bool):
-        config.VOZ_BARGE_IN_LIVRE = _pref["barge_in_livre"]
-except Exception:
-    pass
-
 VOZES_PT = [
     {"id": "pt-BR-AntonioNeural", "rotulo": "Antônio (masculina, grave)"},
     {"id": "pt-BR-FranciscaNeural", "rotulo": "Francisca (feminina)"},
@@ -644,15 +704,28 @@ ARQUIVO_PREFERENCIAS = getattr(config, "DIR_DADOS", Path(__file__).resolve().par
 MODOS_VOZ = ("auto", "live", "classico")
 
 
+def _vozes_nuvem_configuradas():
+    """Estado atual dos IDs Fish Audio por perfil (config em memória/.env)."""
+    saida = {}
+    for p, attr in _ATTR_VOZ_NUVEM_PERFIL.items():
+        val = str(getattr(config, attr, "") or _VOZ_NUVEM_IDS_ENV.get(p, "") or "").strip()
+        saida[p] = val
+    if not saida["ultron"]:
+        saida["ultron"] = str(getattr(config, "VOZ_NUVEM_ID", "") or "").strip()
+    return saida
+
+
 def preferencias():
-    """Preferências de voz salvas (voz, tom, velocidade, modo, barge_in_livre). Padrão = .env."""
+    """Preferências de voz salvas (voz, tom, velocidade, modo, barge_in_livre, vozes_nuvem). Padrão = .env."""
     modo_cfg = str(getattr(config, "VOZ_MODO", "auto") or "auto").strip().lower()
+    base_nuvem = _vozes_nuvem_configuradas()
     base = {
         "voz": getattr(config, "VOZ", "pt-BR-AntonioNeural"),
         "pitch": getattr(config, "VOZ_PITCH", "-12Hz"),
         "rate": getattr(config, "VOZ_RATE", "+0%"),
         "modo": modo_cfg if modo_cfg in MODOS_VOZ else "auto",
         "barge_in_livre": bool(getattr(config, "VOZ_BARGE_IN_LIVRE", True)),
+        "vozes_nuvem": base_nuvem,
     }
     try:
         salvo = json.loads(ARQUIVO_PREFERENCIAS.read_text(encoding="utf-8"))
@@ -664,6 +737,11 @@ def preferencias():
             base["modo"] = modo_salvo.strip().lower()
         if isinstance(salvo.get("barge_in_livre"), bool):
             base["barge_in_livre"] = salvo["barge_in_livre"]
+        nuvem_salva = salvo.get("vozes_nuvem")
+        if isinstance(nuvem_salva, dict):
+            for p in PERFIS_VOZ_NUVEM:
+                if p in nuvem_salva and isinstance(nuvem_salva[p], str):
+                    base_nuvem[p] = nuvem_salva[p].strip()[:128]
     except (OSError, ValueError, AttributeError):
         pass
     return base
@@ -681,11 +759,26 @@ def salvar_preferencias(valores):
         atual["modo"] = modo.strip().lower()
     if isinstance(valores.get("barge_in_livre"), bool):
         atual["barge_in_livre"] = valores["barge_in_livre"]
+    nuvem_entrada = valores.get("vozes_nuvem")
+    if isinstance(nuvem_entrada, dict):
+        vozes_nuvem = dict(atual.get("vozes_nuvem") or _vozes_nuvem_configuradas())
+        for p in PERFIS_VOZ_NUVEM:
+            if p in nuvem_entrada:
+                bruto = nuvem_entrada[p]
+                limpo = str("" if bruto is None else bruto).strip()[:128]
+                if any(c.isspace() for c in limpo):
+                    raise ValueError("ID de voz Fish Audio não pode conter espaços.")
+                vozes_nuvem[p] = limpo
+        atual["vozes_nuvem"] = vozes_nuvem
     ARQUIVO_PREFERENCIAS.parent.mkdir(parents=True, exist_ok=True)
     ARQUIVO_PREFERENCIAS.write_text(json.dumps(atual, ensure_ascii=False, indent=2), encoding="utf-8")
     config.VOZ, config.VOZ_PITCH, config.VOZ_RATE = atual["voz"], atual["pitch"], atual["rate"]
     config.VOZ_MODO = atual["modo"]
     config.VOZ_BARGE_IN_LIVRE = atual["barge_in_livre"]
+    if isinstance(atual.get("vozes_nuvem"), dict):
+        for p, attr in _ATTR_VOZ_NUVEM_PERFIL.items():
+            if p in atual["vozes_nuvem"]:
+                setattr(config, attr, atual["vozes_nuvem"][p])
     return atual
 
 
@@ -694,10 +787,37 @@ def restaurar_preferencias():
         ARQUIVO_PREFERENCIAS.unlink()
     except FileNotFoundError:
         pass
+    for p, attr in _ATTR_VOZ_NUVEM_PERFIL.items():
+        setattr(config, attr, _VOZ_NUVEM_IDS_ENV.get(p, ""))
     padrao = preferencias()
     config.VOZ_MODO = padrao["modo"]
     config.VOZ_BARGE_IN_LIVRE = padrao["barge_in_livre"]
     return padrao
+
+
+def _aplicar_preferencias_salvas():
+    try:   # preferências salvas vencem o .env, mas nunca quebram a inicialização
+        if not ARQUIVO_PREFERENCIAS.exists():
+            return
+        salvo = json.loads(ARQUIVO_PREFERENCIAS.read_text(encoding="utf-8"))
+        if not isinstance(salvo, dict):
+            return
+        pref = preferencias()
+        config.VOZ, config.VOZ_PITCH, config.VOZ_RATE = pref["voz"], pref["pitch"], pref["rate"]
+        if pref.get("modo") in MODOS_VOZ:
+            config.VOZ_MODO = pref["modo"]
+        if isinstance(pref.get("barge_in_livre"), bool):
+            config.VOZ_BARGE_IN_LIVRE = pref["barge_in_livre"]
+        nuvem_salva = salvo.get("vozes_nuvem")
+        if isinstance(nuvem_salva, dict):
+            for p, attr in _ATTR_VOZ_NUVEM_PERFIL.items():
+                if p in nuvem_salva and isinstance(nuvem_salva[p], str):
+                    setattr(config, attr, nuvem_salva[p].strip()[:128])
+    except Exception:
+        pass
+
+
+_aplicar_preferencias_salvas()
 
 
 def vozes_disponiveis():
@@ -706,12 +826,20 @@ def vozes_disponiveis():
 
 
 def voz_ativa():
+    perfil = _perfil_ativo()
+    nuvem_id = id_voz_nuvem_ativo(perfil)
+    chave_ok = bool(str(getattr(config, "VOZ_NUVEM_CHAVE", "") or "").strip())
     return {
         "id": getattr(config, "VOZ", "pt-BR-AntonioNeural"),
         "reserva": "pyttsx3 (local, sem internet)",
         "modo": getattr(config, "VOZ_MODO", "auto"),
         "barge_in_livre": bool(getattr(config, "VOZ_BARGE_IN_LIVRE", True)),
         "live_disponivel": bool(getattr(config, "CHAVES", {}).get("gemini")),
+        "perfil": perfil,
+        "nuvem_ativa": bool(chave_ok and nuvem_id),
+        "nuvem_id": nuvem_id,
+        "nuvem_chave_configurada": chave_ok,
+        "nuvem_modelo": str(getattr(config, "VOZ_NUVEM_MODELO", "s2.1-pro-free") or "s2.1-pro-free"),
     }
 
 

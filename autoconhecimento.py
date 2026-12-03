@@ -60,7 +60,7 @@ _GRUPOS = {
     "sistema e hardware": (
         "ajustar_brilho", "ajustar_volume", "bloquear_tela", "cancelar_desligamento",
         "desligar_pc", "info_hardware", "info_sistema", "reiniciar_pc",
-        "executar_comando", "rodar_codigo",
+        "executar_comando", "rodar_codigo", "resumo_telemetria_ia",
     ),
     "web e navegador": (
         "abrir_site", "clicar_pagina", "enviar_formulario", "fechar_navegador",
@@ -76,18 +76,22 @@ _GRUPOS = {
     ),
     "mídia e palco": ("ajustar_volume_app", "controlar_midia", "listar_volumes_apps",
                       "mostrar_na_interface", "spotify_adicionar_playlist", "spotify_buscar",
-                      "spotify_estado", "spotify_listar_playlists", "spotify_tocar", "youtube"),
+                      "spotify_estado", "spotify_listar_playlists", "spotify_tocar", "youtube",
+                      "permutacao_do_fone"),
     "memória e lembretes": (
         "briefing_matinal", "cancelar_evento", "cancelar_lembrete", "criar_evento",
         "criar_lembrete", "esquecer_fato", "lembrar_fato", "listar_agenda", "listar_lembretes",
         "obsidian_anexar", "obsidian_buscar", "obsidian_criar", "obsidian_diario",
-        "obsidian_ler", "obsidian_notas", "obsidian_status", "obsidian_tarefas",
+        "obsidian_ler", "obsidian_notas", "obsidian_okf_status", "obsidian_status", "obsidian_tarefas",
     ),
     "automação": ("agendar_fluxo", "criar_fluxo", "executar_fluxo", "listar_fluxos",
                   "listar_jogos", "remover_fluxo"),
     "celular": ("celular_acao_sensivel", "celular_consultar", "celular_controlar", "celular_status"),
     "skills": ("criar_skill", "descartar_skill", "listar_skills", "usar_skill"),
-    "subagentes": ("cancelar_tarefa", "consultar_tarefa", "delegar_tarefa", "listar_tarefas"),
+    "subagentes": (
+        "cancelar_tarefa", "consultar_tarefa", "create_mini_app", "delegar_tarefa",
+        "listar_tarefas", "preparar_worktree_dev",
+    ),
     "desfazer": ("desfazer",),
 }
 GRUPOS_FERRAMENTAS = _GRUPOS

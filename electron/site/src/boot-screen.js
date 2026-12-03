@@ -1,32 +1,37 @@
 // Tela de carregamento pós-desbloqueio (exibida na janela principal após PIN/Hello).
 // Controla 4 estágios reais (Núcleo, Cofre, Áudio AFE, Pronto), campo estelar e orbe 3D.
+import { paintPersonaCore, personaIdFromTheme } from './persona-cores.js';
+import { resolveActiveProfile } from './stage-modules/profile-adapter.js';
 
-const ESTAGIOS = Object.freeze([
-  {
-    word: 'INICIALIZANDO',
-    label: '1/4 · Núcleo Python & API local',
-    hint: 'Confirmando canal com o núcleo local…',
-    pct: 24,
-  },
-  {
-    word: 'VERIFICANDO',
-    label: '2/4 · Cofre cifrado & memória',
-    hint: 'Carregando histórico local e diário de sessão…',
-    pct: 52,
-  },
-  {
-    word: 'CALIBRANDO',
-    label: '3/4 · Audio Front-End (AEC + KWS)',
-    hint: 'Aquecendo loopback WASAPI, Silero VAD e "Ei, Ultron"…',
-    pct: 82,
-  },
-  {
-    word: 'ONLINE',
-    label: '4/4 · Sistemas operacionais',
-    hint: 'Pronto. Diga "Ei, Ultron" ou escreva abaixo.',
-    pct: 100,
-  },
-]);
+function buildEstagios(profile) {
+  const wakeLabel = profile?.wakeWord || profile?.wakeWords?.[0] || profile?.shortDockLabel || 'comando de voz';
+  return [
+    {
+      word: 'INICIALIZANDO',
+      label: '1/4 · Núcleo Python & API local',
+      hint: 'Confirmando canal com o núcleo local…',
+      pct: 24,
+    },
+    {
+      word: 'VERIFICANDO',
+      label: '2/4 · Cofre cifrado & memória',
+      hint: 'Carregando histórico local e diário de sessão…',
+      pct: 52,
+    },
+    {
+      word: 'CALIBRANDO',
+      label: '3/4 · Audio Front-End (AEC + KWS)',
+      hint: `Aquecendo loopback WASAPI, Silero VAD e "${wakeLabel}"…`,
+      pct: 82,
+    },
+    {
+      word: 'ONLINE',
+      label: '4/4 · Sistemas operacionais',
+      hint: profile?.onlineAnnouncement || 'Sistemas online.',
+      pct: 100,
+    },
+  ];
+}
 
 const ESTADOS_VOZ_TERMINAIS = new Set(['ouvindo', 'capturando', 'pausado', 'desativado', 'erro']);
 const ESTADOS_VOZ_AQUECENDO = new Set(['iniciando', 'aquecendo_afe', 'calibrando']);
@@ -38,26 +43,6 @@ function corHexParaRgb(hex) {
     return `${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}`;
   }
   return '255, 52, 70';
-}
-
-function criarGeometriaIcosaedro() {
-  const phi = (1 + Math.sqrt(5)) / 2;
-  const verts = [
-    [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
-    [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
-    [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
-  ].map(([x, y, z]) => {
-    const m = Math.hypot(x, y, z) || 1;
-    return [x / m, y / m, z / m];
-  });
-  const edges = [];
-  for (let i = 0; i < verts.length; i += 1) {
-    for (let j = i + 1; j < verts.length; j += 1) {
-      const d = Math.hypot(verts[i][0] - verts[j][0], verts[i][1] - verts[j][1], verts[i][2] - verts[j][2]);
-      if (d < 1.15) edges.push([i, j]);
-    }
-  }
-  return { verts, edges };
 }
 
 function avaliarProgresso(status, { historicoPronto = false } = {}) {
@@ -92,6 +77,7 @@ function avaliarProgresso(status, { historicoPronto = false } = {}) {
 
 export function criarTelaCarregamento({
   doc = typeof document !== 'undefined' ? document : null,
+  getProfile = null,
   aoConcluir = () => {},
   aoTentarNovamente = () => {},
   agoraMs = () => Date.now(),
@@ -128,8 +114,9 @@ export function criarTelaCarregamento({
   let timerRelogio = null;
   let rafId = null;
   let tempoAnim = 0;
+  let bootVel = 0.52;
+  let bootSpin = 0;
 
-  const geo = criarGeometriaIcosaedro();
   const stars = Array.from({ length: 48 }, (_, i) => ({
     x: ((i * 73) % 100) / 100,
     y: ((i * 37) % 100) / 100,
@@ -173,11 +160,26 @@ export function criarTelaCarregamento({
     timerEl.textContent = `${decorrido.toFixed(1)}s`;
   }
 
+  function activeProfile() {
+    if (typeof getProfile === 'function') {
+      try {
+        const p = getProfile();
+        if (p) return resolveActiveProfile(p);
+      } catch {}
+    }
+    return resolveActiveProfile(doc?.documentElement?.dataset?.theme || 'ultron');
+  }
+
   function renderizarEstado(indice, subs, emErro = false, podePular = false) {
     indiceAtual = indice;
-    const info = ESTAGIOS[indice];
+    const profile = activeProfile();
+    const estagios = buildEstagios(profile);
+    const info = estagios[indice];
     if (overlay) {
       overlay.dataset.bootState = emErro ? 'error' : (indice === 3 ? 'done' : 'loading');
+      overlay.setAttribute?.('aria-label', `Inicializando ${profile.displayName}`);
+      const brandB = overlay.querySelector?.('.boot-brand b');
+      if (brandB) brandB.textContent = profile.displayName;
     }
     if (errorBar) errorBar.hidden = !emErro;
     if (bypassBtn) bypassBtn.hidden = !(emErro && podePular);
@@ -210,7 +212,11 @@ export function criarTelaCarregamento({
   function desenharFrame() {
     if (estado === 'idle') return;
     const reduzido = movimentoReduzido();
-    tempoAnim += reduzido ? 0.004 : 0.016;
+    const dt = reduzido ? 0.004 : 0.016;
+    tempoAnim += dt;
+    const alvoVel = indiceAtual === 3 ? 0.24 : 0.52;
+    bootVel += (alvoVel - bootVel) * (1 - Math.exp(-dt * 1.2));
+    bootSpin += dt * bootVel;
     const rgb = estado === 'error'
       ? '255, 92, 92'
       : (indiceAtual === 3 ? '69, 214, 162' : rgbTema());
@@ -239,51 +245,16 @@ export function criarTelaCarregamento({
       if (ctx) {
         const w = orbCanvas.width || 168;
         const h = orbCanvas.height || 168;
-        const cx = w / 2;
-        const cy = h / 2;
         ctx.clearRect(0, 0, w, h);
-
-        const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 58);
-        grad.addColorStop(0, `rgba(${rgb}, 0.34)`);
-        grad.addColorStop(0.55, `rgba(${rgb}, 0.09)`);
-        grad.addColorStop(1, `rgba(${rgb}, 0)`);
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(cx, cy, 58, 0, Math.PI * 2);
-        ctx.fill();
-
-        const vel = indiceAtual === 3 ? 0.55 : 1.1;
-        const ay = tempoAnim * vel;
-        const ax = Math.sin(tempoAnim * 0.7) * 0.45;
-        const cy1 = Math.cos(ay), sy1 = Math.sin(ay);
-        const cx1 = Math.cos(ax), sx1 = Math.sin(ax);
-        const radius = 36 * (reduzido ? 1 : (1 + Math.sin(tempoAnim * 3.0) * 0.035));
-
-        const proj = geo.verts.map(([vx, vy, vz]) => {
-          const x1 = vx * cy1 + vz * sy1;
-          const z1 = -vx * sy1 + vz * cy1;
-          const y2 = vy * cx1 - z1 * sx1;
-          const z2 = vy * sx1 + z1 * cx1;
-          const scale = 3.2 / (3.2 - z2);
-          return { x: cx + x1 * radius * scale, y: cy + y2 * radius * scale, z: z2 };
+        const persona = personaIdFromTheme(doc?.documentElement?.dataset?.theme || 'ultron');
+        paintPersonaCore(ctx, w, h, tempoAnim, {
+          persona,
+          energy: estado === 'error' ? 0.72 : (indiceAtual === 3 ? 0.45 : 0.30),
+          spinPhase: bootSpin,
+          camRotX: Math.sin(tempoAnim * 0.7) * 0.25 + 0.14,
+          camRotY: bootSpin * 0.22,
+          pulse: 0,
         });
-
-        ctx.lineWidth = 1.15;
-        for (const [a, b] of geo.edges) {
-          const pa = proj[a];
-          const pb = proj[b];
-          const alpha = 0.28 + ((pa.z + pb.z + 2) / 4) * 0.62;
-          ctx.strokeStyle = `rgba(${rgb}, ${alpha.toFixed(2)})`;
-          ctx.beginPath();
-          ctx.moveTo(pa.x, pa.y);
-          ctx.lineTo(pb.x, pb.y);
-          ctx.stroke();
-        }
-
-        ctx.fillStyle = `rgba(${rgb}, 0.92)`;
-        ctx.beginPath();
-        ctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
-        ctx.fill();
       }
     }
 
@@ -323,6 +294,8 @@ export function criarTelaCarregamento({
   function iniciar() {
     limparTimers();
     estado = 'booting';
+    bootVel = 0.52;
+    bootSpin = 0;
     inicioMs = agoraMs();
     prazoMs = inicioMs + timeoutMs;
     if (overlay) {

@@ -559,14 +559,17 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
                 seguranca.log.info("[fala] " + ", ".join(f"{a}->{b}" for a, b in correcoes))
             alternativas = [fala.corrigir(a)[0] for a in (detalhe.get("alternativas") or [])]
             incerteza = cerebro.interpretacao_incerta(cmd, alternativas, detalhe.get("confianca"))
+            publicado_usuario = False
             if incerteza.get("confirmar") and converter_confirmacao:
                 publicar_conversa("user", cmd)
+                publicado_usuario = True
                 if not converter_confirmacao(cmd, incerteza):
                     publicar_conversa("assistant", "Deixei de executar porque a fala estava ambígua.")
                     janela = time.time() + getattr(config, "JANELA_SEGUIMENTO", 15.0)
                     continue
             try:
-                publicar_conversa("user", cmd)
+                if not publicado_usuario:
+                    publicar_conversa("user", cmd)
                 publicar_estado("processando")
                 t_ia = time.perf_counter()
                 resposta = responder_com_voz(cmd, confirmar_voz, "voz")

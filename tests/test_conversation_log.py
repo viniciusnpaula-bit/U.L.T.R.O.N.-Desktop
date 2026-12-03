@@ -9,6 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import desktop_runtime
+import fala
 import sessao
 
 
@@ -101,7 +102,8 @@ class VoiceBridgeTests(unittest.TestCase):
 
             def __init__(self, **_kwargs):
                 # primeira fala com o nome de ativação, depois uma fala qualquer (janela de 10 s)
-                self.falas = iter(["Ei, Ultron, status", "e o volume?"])
+                # wake dinâmico: segue o core ativo (Ultron/Jarvis/Visão) em vez de hardcodar
+                self.falas = iter([f"Ei, {fala.nome_despertar()}, status", "e o volume?"])
 
             def calibrar(self):
                 return None

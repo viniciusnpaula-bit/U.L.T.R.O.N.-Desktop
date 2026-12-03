@@ -1,10 +1,12 @@
 /* Painel de personalidade: identidade, jeito, dados do usuário e saudação. */
+import { resolveActiveProfile } from './stage-modules/profile-adapter.js';
 
 export function criarPainelPersonalidade({
   $,
   bridge = () => window.ultron,
   doc = document,
   onPerfilMudou = null,
+  isProfileUnlocked = () => true,
 }) {
   let perfilAtual = 'ultron';
   let jeitoAtual = 'equilibrado';
@@ -24,7 +26,8 @@ export function criarPainelPersonalidade({
     const jeitoSalvo = jeitosPorPerfil[perfil];
     if (typeof jeitoSalvo === 'string') pintarJeito(jeitoSalvo);
     else if (Object.keys(jeitosPorPerfil).length) pintarJeito('equilibrado');
-    $('headerProfile').textContent = String(perfil || 'ultron').toUpperCase();
+    const resolved = resolveActiveProfile(perfil || 'ultron');
+    $('headerProfile').textContent = resolved.shortDockLabel || String(perfil || 'ultron').toUpperCase();
   }
 
   function renderStyleCards(jeitos) {
@@ -96,7 +99,8 @@ export function criarPainelPersonalidade({
           jeitosPorPerfil[p.id] = p.jeito;
         }
       }
-      const perfilAtivo = atual.perfil || 'ultron';
+      const perfilBruto = atual.perfil || 'ultron';
+      const perfilAtivo = isProfileUnlocked(perfilBruto) ? perfilBruto : 'ultron';
       if (typeof atual.tratamento === 'string') tratamentosPorPerfil[perfilAtivo] = atual.tratamento;
       if (typeof atual.jeito === 'string') jeitosPorPerfil[perfilAtivo] = atual.jeito;
       jeitosCache = Array.isArray(info.jeitos) ? info.jeitos : [];
@@ -156,7 +160,7 @@ export function criarPainelPersonalidade({
   }
 
   async function selecionarPerfil(perfil) {
-    if (!perfil) return null;
+    if (!perfil || !isProfileUnlocked(perfil)) return null;
     pintarPerfil(perfil);
     onPerfilMudou?.(perfil);
     return salvarPersonalidade({ apenasPerfil: true });

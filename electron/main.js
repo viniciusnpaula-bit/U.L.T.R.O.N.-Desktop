@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, ipcMain, powerMonitor, protocol, screen, session, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, powerMonitor, protocol, screen, session, shell } = require('electron');
 const { createApiClient } = require('./api');
 const { validarUrlExterna } = require('./links');
 const { criarRespostaPalco, abrirPdfPalco } = require('./palco-protocol');
@@ -54,12 +54,14 @@ let orbSavedPos = null;
 let orbTeleportSec = 10;
 let orbTeleportTimer = null;
 let orbTeleportMoveTimer = null;
+let orbRestoreTimer = null;
 let orbTeleportSeq = 0;
 let orbTeleportOutSeq = 0;
 let orbTeleportPhase = 'idle';
 let islandHiddenByFullscreen = false;
 let zoomsEnabled = false;
 let lockPendente = false;
+let telemetrySubscribed = false;
 
 function isSender(event, window) {
   return Boolean(window && !window.isDestroyed() && event.sender === window.webContents &&
@@ -252,6 +254,10 @@ function registerApiHandlers() {
     if (!isSender(event, mainWindow)) return null;
     return api.tarefasListar();
   });
+  ipcMain.handle('api:telemetria', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.telemetriaResumo();
+  });
   ipcMain.handle('tarefas:cancelar', (event, id) => {
     if (!isSender(event, mainWindow) || typeof id !== 'string' || !TASK_ID_RE.test(id)) {
       throw new TypeError('Identificador de tarefa inválido.');
@@ -294,6 +300,20 @@ function registerApiHandlers() {
     if (!isSender(event, mainWindow)) return null;
     return api.personalidadePrevia();
   });
+  ipcMain.handle('synthesis:info', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.synthesisInfo();
+  });
+  ipcMain.handle('synthesis:update', (event, data) => {
+    if (!isSender(event, mainWindow)) return null;
+    if (data !== undefined && data !== null && typeof data !== 'object') return null;
+    return api.synthesisUpdate(data || {});
+  });
+  ipcMain.handle('synthesis:provoke', (event, text) => {
+    if (!isSender(event, mainWindow)) return null;
+    if (typeof text !== 'string' || text.length > 4000) return null;
+    return api.synthesisProvoke(text);
+  });
 
   ipcMain.handle('update:info', event => {
     if (!isSender(event, mainWindow)) return null;
@@ -319,6 +339,10 @@ function registerApiHandlers() {
     return api.updateRollback();
   });
 
+  ipcMain.handle('mobile:pairing-qr', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.mobilePairingQr();
+  });
   ipcMain.handle('mobile:pairing-status', event => {
     if (!isSender(event, mainWindow)) return null;
     return api.mobilePairingStatus();
@@ -332,6 +356,24 @@ function registerApiHandlers() {
     if (!isSender(event, mainWindow)) return null;
     if (deviceId !== undefined && deviceId !== null && typeof deviceId !== 'string') return null;
     return api.mobilePairingRevoke(deviceId || null);
+  });
+  ipcMain.handle('mobile:telemetry-subscribe', async (event, action, opts = {}) => {
+    if (!isSender(event, mainWindow)) return null;
+    const act = action === 'unsubscribe' ? 'unsubscribe' : 'subscribe';
+    const rawInterval = Number(opts?.intervalMs);
+    const intervalMs = Number.isFinite(rawInterval) ? Math.min(5000, Math.max(1000, Math.round(rawInterval))) : 1000;
+    const payload = {
+      action: act,
+      intervalMs,
+      subscriptionId: typeof opts?.subscriptionId === 'string' ? opts.subscriptionId.slice(0, 64) : undefined,
+      reason: typeof opts?.reason === 'string' ? opts.reason.slice(0, 32) : (act === 'subscribe' ? 'tab_open' : 'tab_close'),
+    };
+    telemetrySubscribed = act === 'subscribe';
+    try {
+      return await api.telemetrySubscribe(payload.action, payload);
+    } catch {
+      return { subscribed: telemetrySubscribed, intervalMs, fallback: true };
+    }
   });
 
   ipcMain.handle('hud:toggle', event => {
@@ -349,7 +391,7 @@ function registerApiHandlers() {
   ipcMain.handle('hud:snapshot', event => isSender(event, miniWindow) ? lastHudSnapshot : null);
   ipcMain.handle('hud:publish', (event, snapshot) => {
     if (!isSender(event, mainWindow) || !snapshot || typeof snapshot !== 'object') return false;
-    const theme = ['ultron', 'jarvis', 'amber', 'emerald'].includes(snapshot.theme) ? snapshot.theme : 'ultron';
+    const theme = ['ultron', 'jarvis', 'amber'].includes(snapshot.theme) ? snapshot.theme : 'ultron';
     const islandMode = ['auto', 'hover', 'click', 'activity'].includes(snapshot.islandMode) ? snapshot.islandMode : 'auto';
     const nextStyle = ISLAND_STYLES.includes(snapshot.islandStyle) ? snapshot.islandStyle : 'island';
     const islandPos = ISLAND_POSITIONS.includes(snapshot.islandPos) ? snapshot.islandPos : 'top-center';
@@ -366,14 +408,25 @@ function registerApiHandlers() {
       return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : null;
     };
     const fullscreen = snapshot.fullscreen === true;
+    const saiuDeFullscreen = Boolean(lastHudSnapshot?.fullscreen) && !fullscreen;
+    const personaPorTema = { ultron: 'ultron', jarvis: 'jarvis', amber: 'visao' };
+    const persona = ['ultron', 'jarvis', 'visao'].includes(snapshot.persona)
+      ? snapshot.persona
+      : (personaPorTema[theme] || 'ultron');
+    const wakeFallback = { ultron: 'Ultron', jarvis: 'Jarvis', visao: 'Visão' }[persona] || 'Ultron';
     const layoutInfo = computeOrbLayout(islandExpanded);
     lastHudSnapshot = Object.freeze({
       core: clean(snapshot.core, 40) || 'Indisponível',
       api: clean(snapshot.api, 40) || 'Indisponível',
       microphone: clean(snapshot.microphone, 60) || 'Indisponível',
       response: clean(snapshot.response, 500) || 'Indisponível',
-      wake: clean(snapshot.wake, 24) || 'Ultron',
+      wake: clean(snapshot.wake, 24) || wakeFallback,
+      displayName: clean(snapshot.displayName, 32),
+      speakingHudCaption: clean(snapshot.speakingHudCaption, 120),
+      inputPlaceholder: clean(snapshot.inputPlaceholder, 120),
+      discreetMode: snapshot.discreetMode === true,
       theme,
+      persona,
       islandStyle,
       islandMode,
       islandPos,
@@ -398,14 +451,23 @@ function registerApiHandlers() {
     if (miniWindow && !miniWindow.isDestroyed()) {
       if (geometriaMudou) miniWindow.setBounds(islandBounds(islandExpanded, islandPosition), false);
       miniWindow.webContents.send('hud:snapshot', lastHudSnapshot);
-      if (fullscreen && miniWindow.isVisible()) {
+      if (fullscreen) {
+        if (orbRestoreTimer) { clearTimeout(orbRestoreTimer); orbRestoreTimer = null; }
         islandHiddenByFullscreen = true;
-        miniWindow.hide();
-      } else if (!fullscreen && islandHiddenByFullscreen) {
-        islandHiddenByFullscreen = false;
-        miniWindow.showInactive();
+        if (miniWindow.isVisible()) miniWindow.hide();
+        stopOrbTeleportTimer();
+      } else if (saiuDeFullscreen || islandHiddenByFullscreen || !miniWindow.isVisible() || miniWindow.isMinimized()) {
+        garantirOrbeVisivel(true);
+        if (saiuDeFullscreen || islandHiddenByFullscreen) {
+          if (orbRestoreTimer) clearTimeout(orbRestoreTimer);
+          orbRestoreTimer = setTimeout(() => {
+            orbRestoreTimer = null;
+            garantirOrbeVisivel(true);
+          }, 300);
+        }
+      } else if (teleMudou) {
+        syncOrbTeleportTimer();
       }
-      if (teleMudou) syncOrbTeleportTimer();
     } else if (teleMudou) {
       stopOrbTeleportTimer();
     }
@@ -488,8 +550,14 @@ function bloquearSessao() {
 function registrarEnergia() {
   powerMonitor.on('lock-screen', bloquearSessao);
   powerMonitor.on('suspend', bloquearSessao);
-  powerMonitor.on('resume', () => { if (lockPendente) tentarBloquear(3); });
-  powerMonitor.on('unlock-screen', () => { if (lockPendente) tentarBloquear(3); });
+  powerMonitor.on('resume', () => {
+    if (lockPendente) tentarBloquear(3);
+    if (miniWindow && !miniWindow.isDestroyed() && !lastHudSnapshot?.fullscreen) garantirOrbeVisivel(true);
+  });
+  powerMonitor.on('unlock-screen', () => {
+    if (lockPendente) tentarBloquear(3);
+    if (miniWindow && !miniWindow.isDestroyed() && !lastHudSnapshot?.fullscreen) garantirOrbeVisivel(true);
+  });
 }
 
 function restringirCamera() {
@@ -728,9 +796,27 @@ function resizeMiniWindow(expanded) {
   return { side: layout.side, orbOffsetY: layout.orbOffsetY };
 }
 
+function garantirOrbeVisivel(reafirmar = false) {
+  if (!miniWindow || miniWindow.isDestroyed() || lastHudSnapshot?.fullscreen) return false;
+  try {
+    miniWindow.setBounds(islandBounds(islandExpanded, islandPosition), false);
+    if (miniWindow.isMinimized()) miniWindow.restore();
+    miniWindow.setAlwaysOnTop(true, 'screen-saver');
+    if (!miniWindow.isVisible() || islandHiddenByFullscreen || reafirmar) {
+      islandHiddenByFullscreen = false;
+      miniWindow.showInactive();
+      miniWindow.moveTop();
+    }
+    syncOrbTeleportTimer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function createMiniWindow() {
   if (miniWindow && !miniWindow.isDestroyed()) {
-    if (!lastHudSnapshot?.fullscreen) miniWindow.showInactive();
+    if (!lastHudSnapshot?.fullscreen) garantirOrbeVisivel(true);
     return miniWindow;
   }
   const file = path.join(__dirname, 'site', 'mini-hud.html');
@@ -747,8 +833,12 @@ function createMiniWindow() {
   });
   miniWindow.setAlwaysOnTop(true, 'screen-saver');
   secureLocalWindow(miniWindow, file);
+  miniWindow.on('minimize', () => {
+    if (!lastHudSnapshot?.fullscreen) setTimeout(() => garantirOrbeVisivel(true), 60);
+  });
   miniWindow.on('closed', () => {
     stopOrbTeleportTimer();
+    if (orbRestoreTimer) { clearTimeout(orbRestoreTimer); orbRestoreTimer = null; }
     miniWindow = null;
     islandExpanded = false;
     islandHiddenByFullscreen = false;
@@ -766,7 +856,7 @@ function createMiniWindow() {
     if (lastHudSnapshot?.fullscreen) {
       islandHiddenByFullscreen = true;
     } else {
-      miniWindow.showInactive();
+      garantirOrbeVisivel(true);
     }
     syncOrbTeleportTimer();
   });
@@ -794,13 +884,26 @@ function fixYoutubeEmbedHeaders() {
 function createWindow() {
   const indexFile = path.join(__dirname, 'site', 'index.html');
   mainWindow = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 980, minHeight: 640, backgroundColor: '#05070d', autoHideMenuBar: true,
+    width: 1440,
+    height: 900,
+    minWidth: 980,
+    minHeight: 640,
+    backgroundColor: '#07090D',
+    autoHideMenuBar: true,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#07090D',
+      symbolColor: '#7e8a9a',
+      height: 32,
+    },
     icon: path.join(__dirname, 'assets', 'ULTRON.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'), contextIsolation: true,
-      sandbox: true, nodeIntegration: false, zoomFactor: 1,
+      sandbox: true, nodeIntegration: false, zoomFactor: 1, backgroundThrottling: false,
     },
   });
+  mainWindow.setMenuBarVisibility(false);
+  mainWindow.removeMenu();
   secureLocalWindow(mainWindow, indexFile);
   mainWindow.on('minimize', event => {
     if (!quitting) {
@@ -816,7 +919,13 @@ function createWindow() {
       createMiniWindow();
     }
   });
-  mainWindow.on('closed', () => { mainWindow = null; });
+  mainWindow.on('closed', () => {
+    if (telemetrySubscribed) {
+      telemetrySubscribed = false;
+      api.telemetrySubscribe('unsubscribe', { reason: 'tab_close' }).catch(() => {});
+    }
+    mainWindow = null;
+  });
   mainWindow.loadFile(indexFile);
 }
 
@@ -844,9 +953,15 @@ if (!gotSingleInstanceLock) {
     });
     registerApiHandlers();
     fixYoutubeEmbedHeaders();
+    Menu.setApplicationMenu(null);
     createWindow();
     registrarEnergia();
     restringirCamera();
+    screen.on('display-metrics-changed', () => {
+      if (miniWindow && !miniWindow.isDestroyed() && !lastHudSnapshot?.fullscreen) {
+        garantirOrbeVisivel(true);
+      }
+    });
     app.on('before-quit', () => { quitting = true; });
     app.on('activate', () => {
       if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); }

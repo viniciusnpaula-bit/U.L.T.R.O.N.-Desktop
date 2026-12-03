@@ -69,6 +69,13 @@ class _FakeDenoiser:
 
 
 class AfeTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        import personalidade
+        p = patch.object(personalidade, "carregar", return_value={"perfil": "ultron"})
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_preparar_modelos_em_ram_nao_abre_microfone_nem_loopback(self):
         import afe
 

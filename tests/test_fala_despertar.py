@@ -9,6 +9,13 @@ import fala
 
 
 class NormalizarDespertarTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        import personalidade
+        p = patch.object(personalidade, "carregar", return_value={"perfil": "ultron"})
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_grudado_sem_l(self):
         self.assertEqual(
             fala.normalizar_despertar("EIUTRON, aumentar o volume em 20%."),
@@ -56,7 +63,6 @@ class NormalizarDespertarTests(unittest.TestCase):
 
         casos = [
             ("jarvis", "jarvis, que horas são?", "Ei, JARVIS, que horas são?", "ei jarvis", "ei ultron"),
-            ("edith", "edit, abrir o chrome", "Ei, EDITH, abrir o chrome", "ei edit", "ei jarvis"),
             ("visao", "visão, qual a previsão?", "Ei, VISÃO, qual a previsão?", "ei visao", "ei ultron"),
         ]
         for pid, entrada, esperado, wake_ok, wake_outro in casos:
@@ -65,6 +71,23 @@ class NormalizarDespertarTests(unittest.TestCase):
                 rx = fala.regex_wake()
                 self.assertIsNotNone(rx.search(wake_ok))
                 self.assertIsNone(rx.search(wake_outro))
+
+    def test_perfil_despertar_ativo_le_chave_perfil_real_e_classifica_kws(self):
+        from unittest.mock import patch
+        import afe
+        import personalidade
+
+        casos = [
+            ("ultron", "ei ultron", "ultron, abrir", "Ei, ULTRON, abrir"),
+            ("jarvis", "ei jarvis", "jarvis, abrir", "Ei, JARVIS, abrir"),
+            ("visao", "ei visão", "visão, abrir", "Ei, VISÃO, abrir"),
+        ]
+        for pid, kws_txt, cru, frase in casos:
+            with patch.object(personalidade, "carregar", return_value={"perfil": pid}):
+                self.assertEqual(fala.perfil_despertar_ativo(), pid)
+                self.assertEqual(afe._classificar_kws(kws_txt), "wake")
+                self.assertIsNotNone(fala.regex_wake().search(kws_txt.upper()))
+                self.assertEqual(fala.normalizar_despertar(cru), frase)
 
 
 if __name__ == "__main__":

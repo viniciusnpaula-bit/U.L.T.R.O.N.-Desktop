@@ -193,3 +193,35 @@ def executar(fluxo_id: str, executar_ferramenta, confirmar=None, origem="fluxo")
                     "resumo": f"Parei em “{passo.rotulo}”: {motivo}."}
     return {"ok": True, "etapas": etapas, "falhou_em": None,
             "resumo": f"{fluxo.titulo} concluído ({len(etapas)} etapa(s))."}
+
+
+JOBS_ASSINCRONOS: dict[str, str] = {
+    "pesquisa_profunda": "pesquisador",
+    "lote_pdfs": "lote_pdfs",
+    "create_mini_app": "mini_app",
+    "modo_dev": "dev_worktree",
+}
+
+
+def despachar_assincrono(
+    tipo_ou_fluxo: str,
+    objetivo: str = "",
+    *,
+    params: dict | None = None,
+    abrir_palco: bool = True,
+    origem: str = "fluxo",
+) -> dict:
+    """Despacha uma tarefa longa (pesquisa, lote de PDFs, mini-app ou modo dev) para o ledger assíncrono."""
+    chave = str(tipo_ou_fluxo or "").strip().lower()
+    perfil = JOBS_ASSINCRONOS.get(chave)
+    if perfil is None:
+        raise ValueError(f"Job assíncrono desconhecido: {tipo_ou_fluxo}")
+    import tarefas_longas
+    obj_limpo = str(objetivo or f"Executar {chave}").strip()[:300]
+    return tarefas_longas.iniciar(
+        obj_limpo,
+        perfil=perfil,
+        abrir_palco=abrir_palco,
+        origem=origem,
+        params=dict(params) if params is not None else None,
+    )

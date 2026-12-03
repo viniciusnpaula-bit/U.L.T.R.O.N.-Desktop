@@ -223,9 +223,10 @@ test('trocar de tema muda a cor viva sem recolorir a logo', async () => {
   // a logo aparece na interface e no favicon, uma cópia só no projeto
   assert.match(html, /href="icons\/ULTRON-Logo\.png"/);
   // cada tema redefine --core (a cor viva), sem tocar em imagens
-  for (const tema of ['jarvis', 'amber', 'emerald']) {
+  for (const tema of ['jarvis', 'amber']) {
     assert.match(css, new RegExp(`:root\\[data-theme="${tema}"\\]\\s*\\{[^}]*--core:`), tema);
   }
+  assert.doesNotMatch(css, /:root\[data-theme="emerald"\]/);
   assert.doesNotMatch(css, /:root\[data-theme=[^}]*?img/s);
   // o app aplica o tema no documento e guarda a escolha
   assert.match(app, /documentElement\.dataset\.theme/);

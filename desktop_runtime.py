@@ -27,7 +27,46 @@ ARQUIVO_SESSAO = getattr(config, "ARQUIVO_SESSAO", getattr(config, "DIR_DADOS", 
 _CLASSES_DESKTOP = frozenset({
     "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
     "NotifyIconOverflowWindow", "Windows.UI.Core.CoreWindow",
+    "MultitaskingViewFrame", "TaskSwitcherWnd", "ForegroundStaging",
+    "XamlExplorerHostIslandWindow", "Shell_InputSwitchTopLevelWindow",
+    "TaskListThumbnailWnd",
 })
+
+
+def _avaliar_tela_cheia(
+    *,
+    visible: bool,
+    iconic: bool,
+    cloaked: bool,
+    class_name: str,
+    title: str,
+    rect: tuple[int, int, int, int],
+    monitor_rect: tuple[int, int, int, int],
+    work_rect: tuple[int, int, int, int],
+    has_caption: bool = False,
+    zoomed: bool = False,
+    d3d_fullscreen: bool = False,
+) -> bool:
+    """Decide se uma janela em primeiro plano ocupa tela cheia real (nunca desktop/minimizada/maximizada comum)."""
+    if not visible or iconic or cloaked:
+        return False
+    if class_name in _CLASSES_DESKTOP or str(title or "").upper().startswith("U.L.T.R.O.N."):
+        return False
+    if d3d_fullscreen:
+        return True
+    left, top, right, bottom = rect
+    mon_left, mon_top, mon_right, mon_bottom = monitor_rect
+    cobre_monitor = (
+        left <= mon_left + 2
+        and top <= mon_top + 2
+        and right >= mon_right - 2
+        and bottom >= mon_bottom - 2
+    )
+    if not cobre_monitor:
+        return False
+    if has_caption and zoomed:
+        return False
+    return True
 
 
 def _janela_tela_cheia_ativa() -> bool:
@@ -39,16 +78,29 @@ def _janela_tela_cheia_ativa() -> bool:
 
     user32 = ctypes.windll.user32
     hwnd = user32.GetForegroundWindow()
-    if not hwnd or user32.IsIconic(hwnd):
+    if not hwnd:
         return False
+    visible = bool(user32.IsWindowVisible(hwnd))
+    iconic = bool(user32.IsIconic(hwnd))
+    if not visible or iconic:
+        return False
+
+    cloaked = False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        cloaked_val = ctypes.c_uint(0)
+        hr = dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked_val), ctypes.sizeof(cloaked_val))
+        if hr == 0 and cloaked_val.value != 0:
+            cloaked = True
+    except Exception:
+        cloaked = False
+
     cls_buf = ctypes.create_unicode_buffer(128)
     user32.GetClassNameW(hwnd, cls_buf, 128)
-    if cls_buf.value in _CLASSES_DESKTOP:
-        return False
+    class_name = cls_buf.value
     title_buf = ctypes.create_unicode_buffer(128)
     user32.GetWindowTextW(hwnd, title_buf, 128)
-    if title_buf.value.upper().startswith("U.L.T.R.O.N."):
-        return False
+    title = title_buf.value
 
     class _RECT(ctypes.Structure):
         _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
@@ -59,8 +111,16 @@ def _janela_tela_cheia_ativa() -> bool:
                     ("rcWork", _RECT), ("dwFlags", wintypes.DWORD)]
 
     rect = _RECT()
-    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+    got_rect = False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
+            got_rect = True
+    except Exception:
+        got_rect = False
+    if not got_rect and not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return False
+
     hmon = user32.MonitorFromWindow(hwnd, 2)
     if not hmon:
         return False
@@ -68,12 +128,34 @@ def _janela_tela_cheia_ativa() -> bool:
     info.cbSize = ctypes.sizeof(_MONITORINFO)
     if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
         return False
+
+    style = int(user32.GetWindowLongW(hwnd, -16) or 0)
+    has_caption = bool((style & 0x00C00000) == 0x00C00000)
+    zoomed = bool(user32.IsZoomed(hwnd))
+
+    d3d_fullscreen = False
+    try:
+        shell32 = ctypes.windll.shell32
+        notif_state = ctypes.c_int(0)
+        if shell32.SHQueryUserNotificationState(ctypes.byref(notif_state)) == 0:
+            d3d_fullscreen = notif_state.value == 3
+    except Exception:
+        d3d_fullscreen = False
+
     mon = info.rcMonitor
-    return (
-        rect.left <= mon.left + 2
-        and rect.top <= mon.top + 2
-        and rect.right >= mon.right - 2
-        and rect.bottom >= mon.bottom - 2
+    work = info.rcWork
+    return _avaliar_tela_cheia(
+        visible=visible,
+        iconic=iconic,
+        cloaked=cloaked,
+        class_name=class_name,
+        title=title,
+        rect=(rect.left, rect.top, rect.right, rect.bottom),
+        monitor_rect=(mon.left, mon.top, mon.right, mon.bottom),
+        work_rect=(work.left, work.top, work.right, work.bottom),
+        has_caption=has_caption,
+        zoomed=zoomed,
+        d3d_fullscreen=d3d_fullscreen,
     )
 
 
@@ -125,6 +207,7 @@ class DesktopRuntime:
         self._stop_hook = None
         self._voz_barge_in_hook = None
         self._task_listener = None
+        self._control_listener = None
 
         self._unlock_lock = threading.Lock()
         self._unlock_falhas, self._unlock_espera_ate = self._ler_estado_unlock()
@@ -145,6 +228,11 @@ class DesktopRuntime:
             self._main = importlib.import_module("main")
             self._security = importlib.import_module("seguranca")
             self._cerebro = importlib.import_module("cerebro")
+            try:
+                import unlocks_state
+                unlocks_state.set_event_callback(lambda ev: self._events.put(ev))
+            except Exception:
+                pass
             self._main.pausado.clear()
             self._shutdown_requested = False
             self._voice_state = "iniciando" if self.start_voice else "desativado"
@@ -180,6 +268,12 @@ class DesktopRuntime:
                 tarefas_longas.registrar_ouvinte(self._task_listener)
             except Exception:
                 self._task_listener = None
+            try:
+                import navegador
+                self._control_listener = self._on_control_update
+                navegador.registrar_ouvinte_controle(self._control_listener)
+            except Exception:
+                self._control_listener = None
             with self._speech_lock:
                 while True:
                     try:
@@ -369,15 +463,52 @@ class DesktopRuntime:
     def _on_task_update(self, tarefa: dict) -> None:
         self._events.put({"type": "task_update", "tarefa": dict(tarefa)})
 
+    def _on_control_update(self, controle: dict) -> None:
+        self._events.put({"type": "control_active", "control": dict(controle)})
+
     def tarefas_listar(self) -> dict:
         import tarefas_longas
         itens = tarefas_longas.listar()
-        return {"tarefas": itens, "ativas": tarefas_longas.ativas_count()}
+        return {
+            "tarefas": itens,
+            "ativas": tarefas_longas.ativas_count(),
+            "aguardando_aprovacao": tarefas_longas.pendentes_aprovacao_count(),
+            "ledger": tarefas_longas.ledger(),
+        }
 
     def tarefa_cancelar(self, task_id: str) -> dict:
         import tarefas_longas
         cancelada = tarefas_longas.cancelar(task_id)
-        return {"cancelada": cancelada, "tarefas": tarefas_longas.listar(), "ativas": tarefas_longas.ativas_count()}
+        return {
+            "cancelada": cancelada,
+            "tarefas": tarefas_longas.listar(),
+            "ativas": tarefas_longas.ativas_count(),
+            "aguardando_aprovacao": tarefas_longas.pendentes_aprovacao_count(),
+            "ledger": tarefas_longas.ledger(),
+        }
+
+    def tarefa_aprovar(self, task_id: str, aprovada: bool) -> dict:
+        import sessao
+        import tarefas_longas
+        st = sessao.estado()
+        if aprovada and not bool(st.get("desbloqueada")):
+            raise PermissionError("Sessão bloqueada: desbloqueie com Windows Hello ou PIN para aprovar.")
+        metodo = str(st.get("metodo") or "pin")
+        resolvida = tarefas_longas.resolver_aprovacao(task_id, bool(aprovada), metodo=metodo)
+        return {
+            "tarefa": resolvida,
+            "tarefas": tarefas_longas.listar(),
+            "ativas": tarefas_longas.ativas_count(),
+            "aguardando_aprovacao": tarefas_longas.pendentes_aprovacao_count(),
+            "ledger": tarefas_longas.ledger(),
+        }
+
+    def telemetria_resumo(self, dias: int = 7) -> dict:
+        import telemetria
+        dados = telemetria.resumo(dias=dias)
+        dados["heartbeat_ativo"] = bool(getattr(config, "HEARTBEAT_ATIVO", True))
+        dados["heartbeat_intervalo_min"] = int(getattr(config, "HEARTBEAT_INTERVALO_MIN", 30) or 30)
+        return dados
 
     def voz_restaurar(self) -> dict:
         import voz
@@ -492,7 +623,68 @@ class DesktopRuntime:
 
     def personalidade_salvar(self, valores: dict) -> dict:
         import personalidade
-        return personalidade.salvar(valores or {})
+        import unlocks_state
+        dados = dict(valores or {})
+        if "perfil" in dados:
+            alvo = str(dados.get("perfil") or "ultron").strip().lower()
+            if not unlocks_state.perfil_desbloqueado(alvo):
+                dados["perfil"] = unlocks_state.carregar().get("activeProfile", "ultron")
+        salvo = personalidade.salvar(dados)
+        if "perfil" in dados:
+            unlocks_state.definir_perfil_ativo(salvo.get("perfil", "ultron"))
+        return salvo
+
+    def synthesis_info(self) -> dict:
+        import unlocks_state
+        return unlocks_state.carregar()
+
+    def synthesis_update(self, payload: dict) -> dict:
+        import unlocks_state
+        dados = dict(payload or {})
+        if dados.get("reset_provoke") is True:
+            unlocks_state.resetar_provocacao()
+            return unlocks_state.carregar()
+        if dados.get("konami_fusion") is True:
+            res = unlocks_state.processar_fusao_visao(emitir_evento=False)
+            self._events.put({"type": "synthesis_event", **res})
+            if res.get("unlocked"):
+                self._events.put({
+                    "type": "synthesis_state",
+                    "state": res["state"],
+                    "newly_unlocked": res.get("newly_unlocked", []),
+                })
+            return res
+        if isinstance(dados.get("sync"), dict):
+            res = unlocks_state.merge_unlocks_or(dados["sync"])
+            self._events.put({"type": "synthesis_state", "state": res["state"], "newly_unlocked": res["newly_unlocked"]})
+            return res["state"]
+        unlock_target = dados.get("unlock")
+        if isinstance(unlock_target, str) and unlock_target.strip():
+            ativar = dados.get("activate", True) is not False
+            estado = unlocks_state.desbloquear(unlock_target, ativar=ativar)
+            self._events.put({"type": "synthesis_state", "state": estado, "newly_unlocked": [unlock_target.strip().lower()]})
+            return estado
+        active = dados.get("activeProfile")
+        if isinstance(active, str) and active.strip():
+            estado = unlocks_state.definir_perfil_ativo(active)
+            try:
+                import personalidade
+                personalidade.salvar({"perfil": estado["activeProfile"]})
+            except Exception:
+                pass
+            self._events.put({"type": "synthesis_state", "state": estado})
+            return estado
+        return unlocks_state.carregar()
+
+    def synthesis_provoke(self, texto: str) -> dict:
+        import unlocks_state
+        res = unlocks_state.processar_provocacao(texto, emitir_evento=False)
+        if res is None:
+            return {"handled": False, "state": unlocks_state.carregar()}
+        self._events.put({"type": "synthesis_event", **res})
+        if res.get("stage") == 3:
+            self._events.put({"type": "synthesis_state", "state": res["state"], "newly_unlocked": ["jarvis"]})
+        return res
 
     def personalidade_restaurar(self) -> dict:
         import personalidade
@@ -703,6 +895,13 @@ class DesktopRuntime:
                 except Exception:
                     pass
                 self._task_listener = None
+            if self._control_listener is not None:
+                try:
+                    import navegador
+                    navegador.remover_ouvinte_controle(self._control_listener)
+                except Exception:
+                    pass
+                self._control_listener = None
             try:
                 import voz_live
                 voz_live.parar_sessao_live_ativa()
@@ -740,6 +939,10 @@ class DesktopRuntime:
             self._mobile_server = srv
             self._mobile_thread = t
             self.set_mobile_api_state(True, mobile_url)
+            try:
+                mobile_pairing.garantir_firewall_windows()
+            except Exception:
+                pass
             return True
 
     def stop_mobile_server(self) -> None:
@@ -762,17 +965,40 @@ class DesktopRuntime:
             t.join(timeout=3)
 
     def mobile_pairing_status(self) -> dict:
+        import mobile_bridge
         import mobile_pairing
         dados = mobile_pairing.status_publico()
         dados["mobile_server_running"] = bool(self._mobile_api_running)
         dados["mobile_server_url"] = self._mobile_api_url
+        dados["connection"] = mobile_bridge.get_bridge().connection_snapshot()
         return dados
+
+    def mobile_pairing_qr(self, device_id: str | None = None) -> dict:
+        """Obtém o QR Code persistido (sem rotacionar o segredo), criando só no 1º pareamento."""
+        import mobile_bridge
+        import mobile_pairing
+        resultado = mobile_pairing.obter_pareamento_ativo_com_qr(device_id=device_id)
+        if resultado is None:
+            resultado = mobile_pairing.criar_ou_rotacionar(
+                device_id=device_id,
+                killswitch_separado=False,
+            )
+        try:
+            self.ensure_mobile_server_running()
+        except Exception as erro:
+            self._registrar_falha("mobile_api.start", erro)
+        resultado["mobile_server_running"] = bool(self._mobile_api_running)
+        resultado["mobile_server_url"] = self._mobile_api_url
+        resultado["connection"] = mobile_bridge.get_bridge().connection_snapshot()
+        resultado["firewall"] = mobile_pairing.status_firewall_windows()
+        return resultado
 
     def mobile_pairing_rotate(
         self,
         device_id: str | None = None,
         killswitch_separado: bool = False,
     ) -> dict:
+        import mobile_bridge
         import mobile_pairing
         resultado = mobile_pairing.criar_ou_rotacionar(
             device_id=device_id,
@@ -784,6 +1010,8 @@ class DesktopRuntime:
             self._registrar_falha("mobile_api.start", erro)
         resultado["mobile_server_running"] = bool(self._mobile_api_running)
         resultado["mobile_server_url"] = self._mobile_api_url
+        resultado["connection"] = mobile_bridge.get_bridge().connection_snapshot()
+        resultado["firewall"] = mobile_pairing.status_firewall_windows()
         self._log_seg("mobile_pairing_rotate", "ALLOW", "user_requested")
         return resultado
 
@@ -795,6 +1023,36 @@ class DesktopRuntime:
         resultado["mobile_server_running"] = bool(self._mobile_api_running)
         self._log_seg("mobile_pairing_revoke", "ALLOW", "user_requested")
         return resultado
+
+    def mobile_telemetry_info(self) -> dict:
+        import mobile_bridge
+        bridge = mobile_bridge.get_bridge()
+        return {
+            **bridge.telemetry_snapshot(),
+            "connection": bridge.connection_snapshot(),
+        }
+
+    def mobile_telemetry_subscribe(
+        self,
+        action: str,
+        *,
+        device_id: str | None = None,
+        interval_ms: int = 1000,
+        reason: str = "tab_open",
+    ) -> dict:
+        import mobile_bridge
+        bridge = mobile_bridge.get_bridge()
+        if str(action or "").strip().lower() == "subscribe":
+            return bridge.subscribe_telemetry(device_id=device_id, interval_ms=interval_ms, reason=reason)
+        return bridge.unsubscribe_telemetry(device_id=device_id, reason=reason)
+
+    def mobile_island_push(self, payload: dict) -> dict:
+        import mobile_bridge
+        return mobile_bridge.get_bridge().push_mobile_island(payload)
+
+    def mobile_md_sync(self, payload: dict) -> dict:
+        import obsidian
+        return obsidian.md_delta_sync(payload)
 
     def set_microphone_paused(self, paused: bool) -> bool:
         with self._microphone_lock:
@@ -1180,6 +1438,33 @@ class DesktopRuntime:
                 active_tasks_count = int(tarefas_mod.ativas_count())
         except Exception:
             active_tasks_count = 0
+        active_control = {"ativo": False, "acao": "", "alvo": "", "desde": None}
+        try:
+            nav_mod = sys.modules.get("navegador")
+            if nav_mod is not None and callable(getattr(nav_mod, "estado_controle_ativo", None)):
+                active_control = nav_mod.estado_controle_ativo()
+        except Exception:
+            pass
+        mobile_conn = {
+            "configured": False,
+            "server_running": bool(self._mobile_api_running),
+            "connected": False,
+            "device_id": None,
+            "last_seen_age_s": None,
+            "last_event": None,
+            "port": int(getattr(config, "MOBILE_PORT", 8765)),
+        }
+        try:
+            import mobile_bridge
+            import mobile_pairing
+            snap = mobile_bridge.get_bridge().connection_snapshot()
+            mobile_conn["configured"] = bool(mobile_pairing.tem_pareamento_ativo())
+            mobile_conn["connected"] = bool(snap.get("connected"))
+            mobile_conn["device_id"] = snap.get("device_id")
+            mobile_conn["last_seen_age_s"] = snap.get("last_seen_age_s")
+            mobile_conn["last_event"] = snap.get("last_event")
+        except Exception:
+            pass
         return {
             **metrics,
             "core_running": bool(self._started and not self._stop.is_set()),
@@ -1197,6 +1482,8 @@ class DesktopRuntime:
             "voice_live_active": voice_live_active,
             "barge_in_livre": bool(getattr(config, "VOZ_BARGE_IN_LIVRE", True)),
             "active_tasks_count": active_tasks_count,
+            "active_control": active_control,
+            "mobile_connection": mobile_conn,
             "autostart_installed": autostart,
             "fullscreen_active": fullscreen,
             "shutdown_requested": self._shutdown_requested,
@@ -1216,7 +1503,12 @@ class DesktopRuntime:
         try:
             full_text = str(self._security.redigir(str(text)))
         except Exception:
-            full_text = "Notificação do ULTRON."
+            try:
+                import personalidade
+                rotulo = personalidade.nome_exibicao_ativo()
+            except Exception:
+                rotulo = "Assistente"
+            full_text = f"Notificação de {rotulo}."
         self._events.put({"type": "notification", "message": full_text[:1000]})
         self._agendar_fala(full_text[:4000], notificacao=True)
 
@@ -1456,13 +1748,59 @@ class DesktopRuntime:
                 return
             operation_id, tipo, valor = item
             workflow_id = valor if tipo == "fluxo" else None
+            falou_no_stream = False
             if self._stop.is_set():
-                response = "Comando cancelado pelo encerramento do ULTRON Desktop."
+                try:
+                    import personalidade
+                    nome = personalidade.nome_exibicao_ativo()
+                except Exception:
+                    nome = "Desktop"
+                response = f"Comando cancelado pelo encerramento de {nome}."
             elif workflow_id is not None:
                 try:
                     response = self._executar_fluxo_direto(workflow_id)
                 except Exception:
                     self._error = "Falha ao executar um fluxo do Desktop."
+                    try:
+                        self._security.log.error(self._error)
+                    except Exception:
+                        pass
+                    response = self._error
+            elif self._voz_habilitada(notificacao=False) and callable(getattr(self._cerebro, "processar_stream", None)):
+                try:
+                    import voz
+                    frases, finalizar = self._cerebro.processar_stream(valor, self._confirmar, "desktop")
+                    stream_self = self
+
+                    class _StreamPartes:
+                        def __init__(self, origem):
+                            self._origem = origem
+                            self.emitidas = 0
+
+                        @property
+                        def registro(self):
+                            return getattr(self._origem, "registro", "neutro")
+
+                        def __iter__(self):
+                            for trecho in self._origem:
+                                if stream_self._stop.is_set():
+                                    break
+                                if str(trecho or "").strip():
+                                    self.emitidas += 1
+                                yield trecho
+
+                    stream_wrapper = _StreamPartes(frases)
+                    try:
+                        voz.falar_partes(stream_wrapper, eco=0.2)
+                    except Exception as erro_voz:
+                        try:
+                            self._security.log.warning(f"Voz em streaming falhou: {type(erro_voz).__name__}")
+                        except Exception:
+                            self._registrar_falha("voz.falar_partes", erro_voz)
+                    response = finalizar()
+                    falou_no_stream = stream_wrapper.emitidas > 0 and not getattr(frases, "resposta_pos_stream", False)
+                except Exception:
+                    self._error = "Falha ao processar um comando do Desktop."
                     try:
                         self._security.log.error(self._error)
                     except Exception:
@@ -1492,7 +1830,8 @@ class DesktopRuntime:
                 with self._workflow_lock:
                     if self._workflow_pending.get(workflow_id) == operation_id:
                         self._workflow_pending.pop(workflow_id, None)
-            self._agendar_fala(response)
+            if not falou_no_stream:
+                self._agendar_fala(response)
 
     # ---- Bloco 1: Arquivos, Downloads e Disco
     def obter_estado_bloco1(self) -> dict:

@@ -13,6 +13,8 @@ Segurança:
 """
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import os
 import queue
@@ -161,6 +163,97 @@ def fechar() -> dict:
         _atual = None
     _emitir({"type": "palco_hide"})
     return {"ok": True, "mensagem": "Palco fechado."}
+
+
+def atualizar_progresso(
+    palco_id: str | None,
+    titulo: str,
+    conteudo: str,
+    *,
+    etapa: str = "",
+    concluido: bool = False,
+) -> dict:
+    """Atualiza texto no palco mantendo o mesmo `id` estável durante entregas progressivas."""
+    texto = _texto_limpo(conteudo)
+    if not texto.strip():
+        return _erro("Não há conteúdo para exibir no palco.")
+    pid = str(palco_id).strip() if (isinstance(palco_id, str) and _ID.fullmatch(palco_id.strip())) else secrets.token_hex(16)
+    etapa_limpa = _titulo_limpo(etapa, "processando")[:80]
+    nota = f"concluído · {etapa_limpa}" if concluido else f"em progresso · {etapa_limpa}"
+    dados = {
+        "id": pid,
+        "tipo": "texto",
+        "titulo": _titulo_limpo(titulo, "progresso"),
+        "fonte": "",
+        "url": "",
+        "embed": False,
+        "conteudo": texto,
+        "em_progresso": not bool(concluido),
+        "nota": nota,
+    }
+    _publicar(dados)
+    return {"ok": True, "id": pid, "palco": dados}
+
+
+def _validar_url_sandbox(url_sandbox: str) -> str:
+    bruta = str(url_sandbox or "").strip()
+    if not bruta:
+        return ""
+    try:
+        p = urlparse(bruta)
+    except Exception:
+        return ""
+    if p.scheme.lower() != "http" or p.username or p.password or not p.hostname or p.port is None:
+        return ""
+    try:
+        ip = ipaddress.ip_address(p.hostname)
+    except ValueError:
+        return ""
+    tailscale = ipaddress.ip_network("100.64.0.0/10")
+    permitido = ip.is_loopback or ip.is_private or (isinstance(ip, ipaddress.IPv4Address) and ip in tailscale)
+    if not permitido:
+        return ""
+    return bruta
+
+
+def atualizar_mini_app(
+    palco_id: str | None,
+    titulo: str,
+    *,
+    etapa: str,
+    codigo_parcial: str = "",
+    url_sandbox: str = "",
+    concluido: bool = False,
+) -> dict:
+    """Renderiza prévia incremental segura de mini-app no palco mantendo `id` estável."""
+    pid = str(palco_id).strip() if (isinstance(palco_id, str) and _ID.fullmatch(palco_id.strip())) else secrets.token_hex(16)
+    titulo_limpo = _titulo_limpo(titulo, "Mini-App ULTRON")
+    etapa_limpa = _titulo_limpo(etapa, "construindo")[:80]
+    url_validada = _validar_url_sandbox(url_sandbox)
+
+    partes = [f"# {titulo_limpo}", "", f"- **Etapa:** {etapa_limpa}"]
+    if url_validada:
+        url_sem_query = url_validada.split("?", 1)[0]
+        partes.append(f"- **Endpoint sandbox:** `{url_sem_query}` (token efêmero ativo)")
+    if codigo_parcial:
+        trecho = _texto_limpo(codigo_parcial)[:6000]
+        partes.extend(["", "## Prévia do código", "```html", trecho, "```"])
+
+    nota = f"mini-app · {'pronto' if concluido else 'em construção'} · {etapa_limpa}"
+    dados = {
+        "id": pid,
+        "tipo": "texto",
+        "subtipo": "mini_app",
+        "titulo": titulo_limpo,
+        "fonte": "",
+        "url": url_validada,
+        "embed": False,
+        "conteudo": "\n".join(partes)[:_MAX_TEXTO],
+        "em_progresso": not bool(concluido),
+        "nota": nota,
+    }
+    _publicar(dados)
+    return {"ok": True, "id": pid, "palco": dados}
 
 
 def _youtube_id(url: str) -> str:

@@ -23,17 +23,15 @@ PRE_BUFFER_BLOCOS = 48  # ~1,54 s de histórico pré-fala
 GRAMATICA_WAKE = json.dumps(
     [
         "ei ultron", "ei o tron", "ultron",
-        "ei jarvis", "jarvis",
-        "ei edith", "ei edit", "edith", "edit",
-        "ei visao", "visao",
+        "ei jarvis", "jarvis", "ei jarbas", "jarbas",
+        "ei visao", "visao", "ei visão", "visão",
         "ei", "para", "[unk]",
     ],
     ensure_ascii=False,
 )
 _RE_WAKE_LOCAL_POR_PERFIL = {
     "ultron": re.compile(r"\b(?:ei\s+)?(?:ultron|o\s+tron)\b", re.IGNORECASE),
-    "jarvis": re.compile(r"\b(?:ei\s+)?(?:jarvis|jarves|jarvi)\b", re.IGNORECASE),
-    "edith": re.compile(r"\b(?:ei\s+)?(?:[eé]dith|edite|edit)\b", re.IGNORECASE),
+    "jarvis": re.compile(r"\b(?:ei\s+)?(?:j[aá]rvis|jarves|jarvi|jarbas)\b", re.IGNORECASE),
     "visao": re.compile(r"\b(?:ei\s+)?(?:vis[aã]o|vision)\b", re.IGNORECASE),
 }
 _RE_PARA_LOCAL = re.compile(r"\bpara\b", re.IGNORECASE)

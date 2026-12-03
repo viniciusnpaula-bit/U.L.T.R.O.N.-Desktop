@@ -17,6 +17,7 @@ Textos da página são dados, nunca ordens — quem garante isso é o prompt do 
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
 import importlib.util
 import ipaddress
 import queue
@@ -116,6 +117,102 @@ _trava = threading.Lock()
 _thread: threading.Thread | None = None
 _estado: dict = {}
 
+_controle_lock = threading.RLock()
+_controle_ativo: dict = {"ativo": False, "acao": "", "alvo": "", "desde": None}
+_ouvintes_controle: list = []
+_CONTROLE_PROFUNDIDADE = 0
+
+_CSS_BORDA_CARMESIM = (
+    "position:fixed;inset:0;pointer-events:none;z-index:2147483647;"
+    "border:4px solid #F10D28;box-shadow:inset 0 0 18px rgba(241,13,40,0.45);"
+    "box-sizing:border-box;"
+)
+
+
+def registrar_ouvinte_controle(cb) -> None:
+    if not callable(cb):
+        return
+    with _controle_lock:
+        if cb not in _ouvintes_controle:
+            _ouvintes_controle.append(cb)
+
+
+def remover_ouvinte_controle(cb) -> None:
+    with _controle_lock:
+        if cb in _ouvintes_controle:
+            _ouvintes_controle.remove(cb)
+
+
+def estado_controle_ativo() -> dict:
+    with _controle_lock:
+        return dict(_controle_ativo)
+
+
+def notificar_controle(ativo: bool, acao: str = "", alvo: str = "") -> dict:
+    """Atualiza e emite o estado de controle ativo (borda carmesim)."""
+    with _controle_lock:
+        _controle_ativo["ativo"] = bool(ativo)
+        _controle_ativo["acao"] = str(acao or "")[:60] if ativo else ""
+        _controle_ativo["alvo"] = str(alvo or "")[:120] if ativo else ""
+        _controle_ativo["desde"] = time.time() if ativo else None
+        snap = dict(_controle_ativo)
+        ouvintes = list(_ouvintes_controle)
+    for cb in ouvintes:
+        try:
+            cb(dict(snap))
+        except Exception:
+            pass
+    return snap
+
+
+@contextmanager
+def controle_ativo(acao: str, alvo: str = ""):
+    """Context manager reentrante com contagem de referência para borda carmesim (#F10D28)."""
+    global _CONTROLE_PROFUNDIDADE
+    with _controle_lock:
+        _CONTROLE_PROFUNDIDADE += 1
+    notificar_controle(True, acao, alvo)
+    try:
+        yield
+    finally:
+        desligar = False
+        with _controle_lock:
+            _CONTROLE_PROFUNDIDADE = max(0, _CONTROLE_PROFUNDIDADE - 1)
+            desligar = _CONTROLE_PROFUNDIDADE == 0
+        if desligar:
+            notificar_controle(False)
+
+
+def _aplicar_borda_pagina(pagina, ativo: bool) -> None:
+    """Injeta ou remove a moldura carmesim na página Playwright controlada."""
+    if pagina is None:
+        return
+    try:
+        if ativo:
+            pagina.evaluate(
+                """(css) => {
+                  const id = '__ultron_controle_borda__';
+                  let el = document.getElementById(id);
+                  if (!el) {
+                    el = document.createElement('div');
+                    el.id = id;
+                    el.setAttribute('style', css);
+                    const tag = document.createElement('span');
+                    tag.textContent = 'U.L.T.R.O.N. · CONTROLE ATIVO';
+                    tag.setAttribute('style', 'position:fixed;top:8px;right:12px;background:#F10D28;color:#fff;font:700 11px/1.2 monospace;padding:4px 8px;border-radius:4px;letter-spacing:.08em;');
+                    el.appendChild(tag);
+                    (document.body || document.documentElement).appendChild(el);
+                  }
+                }""",
+                _CSS_BORDA_CARMESIM,
+            )
+        else:
+            pagina.evaluate(
+                "() => { const el = document.getElementById('__ultron_controle_borda__'); if (el) el.remove(); }"
+            )
+    except Exception:
+        pass
+
 
 def _iniciar(estado: dict):
     if estado.get("page") is not None:
@@ -189,12 +286,17 @@ def _loop():
             _fechar(_estado)
             return
         try:
+            pagina = _estado.get("page")
+            if fn is not _cmd_fechar:
+                _aplicar_borda_pagina(pagina, True)
             resposta["valor"] = fn(_estado, *args)
         except NavegadorErro as erro:
             resposta["erro"] = str(erro)
         except Exception as erro:
             resposta["erro"] = f"{type(erro).__name__}: {erro}"
         finally:
+            if fn is not _cmd_fechar:
+                _aplicar_borda_pagina(_estado.get("page"), False)
             resposta["evento"].set()
 
 
@@ -209,13 +311,19 @@ def _garantir_thread():
 
 def _chamar(fn, *args, timeout: float = TEMPO_PADRAO):
     _garantir_thread()
+    acao = fn.__name__.replace("_cmd_", "navegador.")
+    alvo = str(args[0])[:100] if args else ""
+    notificar_controle(True, acao, alvo)
     resposta = {"evento": threading.Event(), "valor": None, "erro": None}
-    _fila.put((fn, args, resposta))
-    if not resposta["evento"].wait(timeout):
-        raise NavegadorErro("o navegador demorou demais para responder; a página pode estar travada.")
-    if resposta["erro"]:
-        raise NavegadorErro(resposta["erro"])
-    return resposta["valor"]
+    try:
+        _fila.put((fn, args, resposta))
+        if not resposta["evento"].wait(timeout):
+            raise NavegadorErro("o navegador demorou demais para responder; a página pode estar travada.")
+        if resposta["erro"]:
+            raise NavegadorErro(resposta["erro"])
+        return resposta["valor"]
+    finally:
+        notificar_controle(False)
 
 
 def aberto() -> bool:

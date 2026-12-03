@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config
+import fala
 import transcricao
 
 
@@ -60,7 +61,8 @@ class WavTests(unittest.TestCase):
 class PromptTests(unittest.TestCase):
     def test_prompt_tem_despertar_comandos_e_limite(self):
         prompt = transcricao.montar_prompt()
-        self.assertIn("Ei, ULTRON", prompt)
+        # wake dinâmico: o vocabulário segue o core ativo (Ultron/Jarvis/Visão)
+        self.assertIn(f"Ei, {fala.nome_despertar().upper()}", prompt)
         self.assertIn("Chrome", prompt)
         self.assertLessEqual(len(prompt), 900)
 

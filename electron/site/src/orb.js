@@ -3,6 +3,9 @@
 // Traduz o status real em { rotulo, energia, brilho, humor, nivel, dica }.
 // `humor` escolhe a animação e `nivel` é o volume do microfone já normalizado
 // pelo limiar calibrado. Nada aqui é inventado: se o campo não vier, é zero.
+import { PERSONA_CORES, normalizePersonaId, personaIdFromTheme, paintPersonaCore } from './persona-cores.js';
+import { getProfileConfig } from './core-ui/profiles-config.js';
+
 const HUMORES = ['ocioso', 'escutando', 'respondendo', 'trabalhando'];
 
 export function normalizarHumor(valor) {
@@ -16,7 +19,8 @@ function nivelDoMicrofone(s) {
   return Math.min(1, Math.max(0, nivel / (limiar * 1.6)));
 }
 
-export function estadoDoOrbe(s, mem, agora) {
+export function estadoDoOrbe(s, mem, agora, perfil = 'ultron') {
+  const cfg = getProfileConfig(perfil);
   if (!s || s.core_running !== true) {
     return { rotulo: 'SEM NÚCLEO', dica: 'O núcleo local não respondeu. Abra pelo ULTRON.exe.', energia: 0, brilho: 0.25, humor: 'ocioso', nivel: 0 };
   }
@@ -26,7 +30,7 @@ export function estadoDoOrbe(s, mem, agora) {
   if (s.microphone_paused) {
     return { rotulo: 'EM SILÊNCIO', dica: 'Escuta pausada. Clique no microfone para retomar.', energia: 0, brilho: 0.35, humor: 'ocioso', nivel: 0 };
   }
-  if (s.speaking) return { rotulo: 'RESPONDENDO', dica: 'O ULTRON está falando.', energia: 0.75, brilho: 1, humor: 'respondendo', nivel: 0 };
+  if (s.speaking) return { rotulo: 'RESPONDENDO', dica: cfg.speakingHint || cfg.speakingHudCaption, energia: 0.75, brilho: 1, humor: 'respondendo', nivel: 0 };
   if (s.microphone_state === 'processando') {
     return { rotulo: 'TRABALHANDO', dica: 'Executando o pedido…', energia: 0.45, brilho: 1, humor: 'trabalhando', nivel: 0 };
   }
@@ -39,7 +43,7 @@ export function estadoDoOrbe(s, mem, agora) {
   if (s.microphone_state === 'calibrando' || s.microphone_state === 'iniciando') {
     return { rotulo: 'CALIBRANDO', dica: 'Medindo o ruído do ambiente…', energia: 0.25, brilho: 0.7, humor: 'trabalhando', nivel: 0 };
   }
-  return { rotulo: 'À ESCUTA', dica: 'Diga "Ei, Ultron" ou escreva abaixo.', energia: 0, brilho: 0.85, humor: 'ocioso', nivel };
+  return { rotulo: 'À ESCUTA', dica: cfg.idleHint || cfg.inputPlaceholder, energia: 0, brilho: 0.85, humor: 'ocioso', nivel };
 }
 
 const CAMERA_PADRAO = Object.freeze({ z: 7.4, foco: (45 * Math.PI) / 180 });
@@ -216,7 +220,7 @@ const PERFIS = {
   trabalhando: { giro: 2.30, anel: 3.2, nucleo: 0.64, bloom: 0.62, onda: 0.35, varredura: 2.6, pulso: 0.5, alfa: 0.92 },
 };
 
-export function criarOrbe(canvas, { modo } = {}) {
+export function criarOrbe(canvas, { modo, persona, interativo = false } = {}) {
   const c = canvas.getContext('2d');
   const reduzir = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   const FILAMENTOS = 4;
@@ -228,8 +232,24 @@ export function criarOrbe(canvas, { modo } = {}) {
     k: 3 + f, m: 7 + (f % 3), p: f * 1.73, v: 0.7 + f * 0.23,
   }));
   let raf = 0, ultimo = 0, fase = 0, giro = 0, tempo = 0, energia = 0, brilho = 0.8;
-  let alvo = { energia: 0, brilho: 0.8 }, cor = hexParaHsl('#ff3446'), corLida = 0;
+  let pausadoJogo = false;
+  let alvo = { energia: 0, brilho: 0.8 }, cor = hexParaHsl('#D92332'), corLida = 0;
+  let personaExplicita = persona ? normalizePersonaId(persona) : null;
+  let invasionState = null;
+  let fusionState = null;
   let w = 0, h = 0, dpr = 1;
+  let pulseActive = false, pulseProgress = 0, ultimoHumorPulso = 'ocioso';
+  let rotVel = 0.24, rotPhase = 0, revImpulse = 0;
+  let alvoRotX = 0.14, alvoRotY = 0, curRotX = 0.14, curRotY = 0;
+  let arrastando = false, movArrasto = 0, ultPtrX = 0, ultPtrY = 0;
+  function personaAtiva() {
+    return personaExplicita || personaIdFromTheme(document.documentElement.dataset.theme);
+  }
+  function pulsar() {
+    pulseActive = true;
+    pulseProgress = 0;
+    revImpulse = Math.min(0.65, revImpulse + 0.45);
+  }
   // Transições entre humores: cada perfil numérico e o peso de cada humor
   // chegam ao alvo exponencialmente, então nada troca de cara de um quadro
   // para o outro. `nivel` é o volume real do microfone, também amortecido.
@@ -262,8 +282,36 @@ export function criarOrbe(canvas, { modo } = {}) {
     alvoY3d = (evento.clientY - (r.top + r.height / 2)) / Math.max(1, r.height);
   };
   const aoSair3d = () => { alvoX3d = 0; alvoY3d = 0; };
+  const aoPtrDown = e => {
+    if (!interativo || e.button !== 0 || modoAtual !== '3d') return;
+    arrastando = true;
+    movArrasto = 0;
+    ultPtrX = e.clientX;
+    ultPtrY = e.clientY;
+  };
+  const aoPtrMove = e => {
+    if (!arrastando) return;
+    const dx = e.clientX - ultPtrX;
+    const dy = e.clientY - ultPtrY;
+    ultPtrX = e.clientX;
+    ultPtrY = e.clientY;
+    movArrasto += Math.hypot(dx, dy);
+    alvoRotY += dx * 0.0065;
+    alvoRotX = Math.max(-1.25, Math.min(1.25, alvoRotX + dy * 0.0065));
+  };
+  const aoPtrUp = () => {
+    if (!arrastando) return;
+    arrastando = false;
+    if (movArrasto < 6) pulsar();
+  };
   window.addEventListener('pointermove', aoMover3d, { passive: true });
   window.addEventListener('pointerleave', aoSair3d);
+  if (interativo) {
+    canvas.addEventListener('pointerdown', aoPtrDown);
+    window.addEventListener('pointermove', aoPtrMove, { passive: true });
+    window.addEventListener('pointerup', aoPtrUp);
+    window.addEventListener('pointercancel', aoPtrUp);
+  }
 
   function medir() {
     dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -624,11 +672,26 @@ export function criarOrbe(canvas, { modo } = {}) {
     const vel = reduzir ? 0.25 : 1;
     fase += dt * (0.6 + 3.4 * energia) * vel;
     giro += dt * (0.05 + 0.55 * energia) * vel;
-    tempo += dt * (0.9 + 1.6 * energia) * vel;
+    tempo += dt * vel;
 
     humorAtual = normalizarHumor(alvo.humor);
     const alvoNivel = Math.min(1, Math.max(0, Number(alvo.nivel) || 0));
     nivel += (alvoNivel - nivel) * (1 - Math.exp(-dt * 7));
+    revImpulse *= Math.exp(-dt * 1.15);
+    const invBoost = invasionState?.active ? 0.45 * (Number(invasionState.intensity) || 0.8) : 0;
+    const fusBoost = fusionState?.active ? 0.35 * (Number(fusionState.intensity) || 0.8) : 0;
+    const alvoRotVel =
+      0.24 +
+      energia * 0.44 +
+      nivel * 0.22 +
+      (humorAtual === 'trabalhando' ? 0.20 : humorAtual === 'respondendo' ? 0.16 : 0) +
+      invBoost +
+      fusBoost +
+      revImpulse;
+    // Inércia assimétrica de motor: acelera suave e desacelera devagar (coast-down perceptível)
+    const taxaRot = alvoRotVel > rotVel ? 2.2 : 0.68;
+    rotVel += (alvoRotVel - rotVel) * (1 - Math.exp(-dt * taxaRot));
+    rotPhase += dt * rotVel * vel;
     const amorteceHumor = 1 - Math.exp(-dt * 3.2);
     for (const chave in suave) suave[chave] += (PERFIS[humorAtual][chave] - suave[chave]) * amorteceHumor;
     for (const nome in pesos) pesos[nome] += ((nome === humorAtual ? 1 : 0) - pesos[nome]) * amorteceHumor;
@@ -637,13 +700,71 @@ export function criarOrbe(canvas, { modo } = {}) {
     c.clearRect(0, 0, canvas.width, canvas.height);
     c.scale(dpr, dpr);
     c.translate(w / 2, h / 2);
-    const R = Math.min(w, h) * 0.5;
+    const coreSize = interativo ? Math.max(180, Math.min(h - 124, w * 0.76, 620)) : Math.min(w, h);
+    const R = coreSize * 0.5;
     const sat = 62 + 38 * energia;
     const luz = 44 + 14 * energia;
     const intensidade = (0.55 + 0.45 * energia) * brilho;
 
-    if (modoAtual === '3d') desenhar3d(dt, R, cor, sat, luz, intensidade);
-    else desenhar2d(R, cor, sat, luz, intensidade);
+    if (modoAtual === '3d') {
+      const amorteceParallax = 1 - Math.exp(-dt * 4.5);
+      px3d += (alvoX3d - px3d) * amorteceParallax;
+      py3d += (alvoY3d - py3d) * amorteceParallax;
+      if (humorAtual === 'respondendo' && ultimoHumorPulso !== 'respondendo') {
+        pulsar();
+      }
+      ultimoHumorPulso = humorAtual;
+      if (pulseActive) {
+        pulseProgress += dt * 0.92;
+        if (pulseProgress >= 1) {
+          pulseActive = false;
+          pulseProgress = 0;
+        }
+      }
+      if (!arrastando && !interativo) {
+        alvoRotX = 0.14 + py3d * 0.42;
+        alvoRotY = px3d * 0.55;
+      }
+      const inercia = 1 - Math.exp(-dt * 5.4);
+      curRotX += (alvoRotX - curRotX) * inercia;
+      curRotY += (alvoRotY - curRotY) * inercia;
+
+      const personaId = personaAtiva();
+      const spec = PERSONA_CORES[personaId] || PERSONA_CORES.ultron;
+      const energiaNucleo = Math.min(
+        1.2,
+        Math.max(
+          0.08,
+          0.16 +
+            energia * 0.68 +
+            nivel * 0.36 +
+            (humorAtual === 'trabalhando' ? 0.28 : humorAtual === 'respondendo' ? 0.22 : 0) +
+            (invasionState?.active ? 0.25 * (Number(invasionState.intensity) || 0.8) : 0) +
+            (fusionState?.active ? 0.30 * (Number(fusionState.intensity) || 0.8) : 0),
+        ),
+      );
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.clearRect(0, 0, w, h);
+      c.save();
+      c.globalAlpha = Math.max(0.28, Math.min(0.95, brilho));
+      const camX = interativo ? curRotX + py3d * 0.18 : curRotX;
+      const camY = interativo ? curRotY + px3d * 0.22 : curRotY;
+      paintPersonaCore(c, w, h, tempo, {
+        persona: personaId,
+        energy: energiaNucleo,
+        spinPhase: rotPhase,
+        accentColor: spec.accentColor,
+        coreSize,
+        camRotX: camX,
+        camRotY: camY,
+        pulse: pulseActive ? pulseProgress : 0,
+        invasionState,
+        fusionState,
+      });
+      c.restore();
+    } else {
+      desenhar2d(R, cor, sat, luz, intensidade);
+    }
 
     raf = requestAnimationFrame(quadro);
   }
@@ -653,28 +774,86 @@ export function criarOrbe(canvas, { modo } = {}) {
     alvoX3d = 0; alvoY3d = 0; px3d = 0; py3d = 0;
   }
 
+  function definirPersona(proxima) {
+    personaExplicita = proxima ? normalizePersonaId(proxima) : null;
+    corLida = 0;
+  }
+
+  function normalizeHookState(next) {
+    if (next === false || next == null) return null;
+    if (typeof next === 'string') {
+      const clean = next.trim().toLowerCase();
+      if (!clean || clean === 'idle' || clean === 'off' || clean === 'none') return null;
+      return { active: true, phase: clean, intensity: 0.85 };
+    }
+    if (typeof next === 'boolean') {
+      return next ? { active: true, intensity: 0.85 } : null;
+    }
+    if (typeof next === 'object') {
+      if (next.active === false) return null;
+      return { active: true, ...next };
+    }
+    return null;
+  }
+
+  function setInvasionState(next) {
+    invasionState = normalizeHookState(next);
+    return invasionState;
+  }
+
+  function setFusionState(next) {
+    fusionState = normalizeHookState(next);
+    return fusionState;
+  }
+
   function aoVisibilidade() {
-    if (document.hidden) { cancelAnimationFrame(raf); raf = 0; }
-    else if (rodando) { ultimo = performance.now(); raf = requestAnimationFrame(quadro); }
+    if (document.hidden || pausadoJogo) { cancelAnimationFrame(raf); raf = 0; }
+    else if (rodando && !raf) { ultimo = performance.now(); raf = requestAnimationFrame(quadro); }
+  }
+  function definirPausaJogo(pausar) {
+    const proximo = Boolean(pausar);
+    if (proximo === pausadoJogo) return;
+    pausadoJogo = proximo;
+    aoVisibilidade();
   }
   document.addEventListener('visibilitychange', aoVisibilidade);
 
   return {
-    iniciar() { if (rodando) return; rodando = true; medir(); ultimo = performance.now(); raf = requestAnimationFrame(quadro); },
+    iniciar() {
+      if (rodando) return;
+      rodando = true;
+      medir();
+      if (!document.hidden && !pausadoJogo) {
+        ultimo = performance.now();
+        raf = requestAnimationFrame(quadro);
+      }
+    },
     parar() {
       rodando = false;
       cancelAnimationFrame(raf);
       raf = 0;
     },
+    definirPausaJogo,
     destruir() {
       this.parar();
       observador.disconnect();
       window.removeEventListener('pointermove', aoMover3d);
       window.removeEventListener('pointerleave', aoSair3d);
+      if (interativo) {
+        canvas.removeEventListener('pointerdown', aoPtrDown);
+        window.removeEventListener('pointermove', aoPtrMove);
+        window.removeEventListener('pointerup', aoPtrUp);
+        window.removeEventListener('pointercancel', aoPtrUp);
+      }
       document.removeEventListener('visibilitychange', aoVisibilidade);
     },
     definir(e) { alvo = e; },
     definirModo,
+    definirPersona,
+    setInvasionState,
+    setFusionState,
+    getAnimationHooks: () => ({ invasionState, fusionState }),
+    pulsar,
     medir,
   };
 }
@@ -684,8 +863,8 @@ export function criarOrbe(canvas, { modo } = {}) {
 export function criarCampo(canvas) {
   const c = canvas.getContext('2d');
   const reduzir = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  let w = 0, h = 0, dpr = 1, raf = 0, ultimo = performance.now(), rodando = false;
-  let perto = [], longe = [], cor = '#ff3446';
+  let w = 0, h = 0, dpr = 1, raf = 0, ultimo = performance.now(), rodando = false, pausadoJogo = false;
+  let perto = [], longe = [], cor = '#D92332', corCampoLida = 0;
   let alvoX = 0, alvoY = 0, px = 0, py = 0;
 
   const sorte = (a, b) => a + Math.random() * (b - a);
@@ -718,6 +897,10 @@ export function criarCampo(canvas) {
     const brutoDt = (t - ultimo) / 1000;
     const dt = Number.isFinite(brutoDt) && brutoDt > 0 ? Math.min(0.05, brutoDt) : 0.016;
     ultimo = t;
+    if (t - corCampoLida > 600) {
+      cor = getComputedStyle(document.documentElement).getPropertyValue('--core').trim() || '#ff3446';
+      corCampoLida = t;
+    }
     const amortece = 1 - Math.exp(-dt * 3.4);
     px += (alvoX - px) * amortece;
     py += (alvoY - py) * amortece;
@@ -749,8 +932,14 @@ export function criarCampo(canvas) {
   }
 
   function aoVisibilidade() {
-    if (document.hidden) { cancelAnimationFrame(raf); raf = 0; }
-    else if (rodando) { ultimo = performance.now(); raf = requestAnimationFrame(quadro); }
+    if (document.hidden || pausadoJogo) { cancelAnimationFrame(raf); raf = 0; }
+    else if (rodando && !raf) { ultimo = performance.now(); raf = requestAnimationFrame(quadro); }
+  }
+  function definirPausaJogo(pausar) {
+    const proximo = Boolean(pausar);
+    if (proximo === pausadoJogo) return;
+    pausadoJogo = proximo;
+    aoVisibilidade();
   }
 
   window.addEventListener('pointermove', aoMover, { passive: true });
@@ -759,7 +948,16 @@ export function criarCampo(canvas) {
   window.addEventListener('resize', medir);
   document.addEventListener('visibilitychange', aoVisibilidade);
   return {
-    iniciar() { if (rodando) return; rodando = true; medir(); ultimo = performance.now(); raf = requestAnimationFrame(quadro); },
+    iniciar() {
+      if (rodando) return;
+      rodando = true;
+      medir();
+      if (!document.hidden && !pausadoJogo) {
+        ultimo = performance.now();
+        raf = requestAnimationFrame(quadro);
+      }
+    },
     parar() { rodando = false; cancelAnimationFrame(raf); raf = 0; },
+    definirPausaJogo,
   };
 }

@@ -72,4 +72,16 @@ def compor(agora=None, cidade=None, executar_ferramenta=None):
             partes.append("Lembretes:\n" + "\n".join(linhas))
     except Exception:
         pass
+    try:
+        import obsidian
+        if obsidian.ativo():
+            vencidas = obsidian.notas_vencidas(hoje=agora.date(), limite=5)
+            if vencidas:
+                linhas = [
+                    f"- {n['titulo']} ({n['nota']}, {n.get('estado', 'obsoleto')}, venceu em {n['vence_em']})"
+                    for n in vencidas
+                ]
+                partes.append("Notas do cofre precisando revisão (OKF):\n" + "\n".join(linhas))
+    except Exception:
+        pass
     return "\n\n".join(parte for parte in partes if parte)

@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config
 import ferramentas
+import personalidade
 import spotify
 
 
@@ -249,10 +250,10 @@ class IntencaoSpotifyTests(unittest.TestCase):
             res_prox = cerebro._executar_acao_rapida("midia:proxima", executar, lambda *_: True, "teste")
             res_ant = cerebro._executar_acao_rapida("midia:anterior", executar, lambda *_: True, "teste")
 
-        self.assertEqual(res_cont, "Reprodução retomada.")
-        self.assertEqual(res_pausa, "Música pausada.")
-        self.assertEqual(res_prox, "Pulando para a próxima faixa.")
-        self.assertEqual(res_ant, "Voltando para a faixa anterior.")
+        self.assertEqual(res_cont, personalidade.confirmacao_perfil("midia_continuar"))
+        self.assertEqual(res_pausa, personalidade.confirmacao_perfil("midia_pausar"))
+        self.assertEqual(res_prox, personalidade.confirmacao_perfil("midia_proxima"))
+        self.assertEqual(res_ant, personalidade.confirmacao_perfil("midia_anterior"))
         self.assertEqual(chamadas, [
             ("controlar_midia", {"acao": "continuar"}, "teste"),
             ("controlar_midia", {"acao": "pausar"}, "teste"),

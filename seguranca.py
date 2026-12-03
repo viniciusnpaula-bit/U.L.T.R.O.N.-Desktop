@@ -113,7 +113,7 @@ def log_seg(origem, acao, risco, decisao, motivo, args=None, resultado=None, usu
     _log_seg.info(" ".join(partes))
 
 
-_RASTREIO_ORIGENS = {"voz", "voz_live", "desktop", "telegram", "mobile", "terminal", "chat", "hud", "subagente", "desconhecida"}
+_RASTREIO_ORIGENS = {"voz", "voz_live", "desktop", "telegram", "mobile", "terminal", "chat", "hud", "subagente", "heartbeat", "desconhecida"}
 _RASTREIO_EVENTOS = {"intent_selected", "tool_selected", "tool_finished", "step_started", "step_finished"}
 _RASTREIO_ACOES = {
     "rocket", "modo_jogo", "minimizar", "hora", "spotify", "conversa",
@@ -128,6 +128,7 @@ _RASTREIO_ACOES = {
     "spotify_adicionar_playlist", "spotify_listar_playlists",
     "delegar_tarefa", "listar_tarefas", "consultar_tarefa", "cancelar_tarefa",
     "verificar_protecao_termica",
+    "preparar_worktree_dev", "obsidian_okf_status", "resumo_telemetria_ia", "create_mini_app",
 }
 _RASTREIO_ETAPAS = {"-", "intent", "tool_call", "rocket_league", "spotify", "minimizar_janelas", "desfazer"}
 _RASTREIO_ESTADOS = {"selected", "started", "success", "failure", "denied", "cancelled", "returned"}
@@ -300,6 +301,19 @@ def autorizar(cls, ferramenta="", origem="desconhecida"):
         if not cls.na_allowlist:
             return DENY, "subagent_outside_allowlist"
         return ALLOW, "subagent_low_risk_allowed"
+    if origem == "heartbeat" or str(origem or "").startswith("heartbeat:"):
+        # Heartbeats são estritamente somente-leitura e nunca executam mutações sem PIN/confirmação.
+        bloqueados_prefixos = (
+            "arquivo.apagar", "arquivo.mover", "arquivo.criar", "arquivo.escrever", "arquivo.organizar",
+            "arquivo.limpar", "arquivo.desfazer", "nota.", "diario.",
+            "comando.", "sistema.", "input.", "obsidian.criar", "obsidian.anexar", "obsidian.diario",
+            "dev.", "processo.", "miniapp.", "disco.", "imagem.", "projeto.", "backup.", "desktop.",
+            "permissao.", "usb.", "bloco1.", "bloco2.", "energia.", "memoria.purgar", "bluetooth.",
+            "subagente.delegar", "subagente.cancelar",
+        )
+        if cls.risco != BAIXO or not cls.na_allowlist or str(cls.operacao or "").startswith(bloqueados_prefixos):
+            return DENY, "heartbeat_readonly_blocked"
+        return ALLOW, "heartbeat_readonly_allowed"
     if modo_admin_ativo(origem):
         return ALLOW, "admin_operational_mode"
     if cls.risco == BAIXO:

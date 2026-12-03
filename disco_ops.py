@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -529,11 +530,53 @@ def _limpar_builds_antigos(projetos_pastas: list[str], dias: int = 30, simular: 
     return {"pastas_removidas": len(pastas_removidas), "detalhes": pastas_removidas}
 
 
+def _limpar_temp_usuario(simular: bool = True, idade_min_seg: int = 3600) -> dict:
+    """Limpa arquivos temporários ociosos do usuário em TEMP, preservando sandboxes ULTRON ativos."""
+    temp_dir = Path(tempfile.gettempdir())
+    if not temp_dir.exists() or not temp_dir.is_dir():
+        return {"bytes_liberados": 0, "arquivos_removidos": 0}
+
+    agora = time.time()
+    bytes_liberados = 0
+    arquivos_removidos = 0
+    try:
+        entries = list(temp_dir.iterdir())
+    except (OSError, PermissionError):
+        return {"bytes_liberados": 0, "arquivos_removidos": 0}
+
+    for entry in entries:
+        if entry.name.startswith("ultron_miniapp_"):
+            continue
+        try:
+            st = entry.stat()
+            if (agora - st.st_mtime) < idade_min_seg:
+                continue
+            if entry.is_file() or entry.is_symlink():
+                tam = st.st_size
+                if not simular:
+                    entry.unlink(missing_ok=True)
+                bytes_liberados += tam
+                arquivos_removidos += 1
+            elif entry.is_dir():
+                tam = sum(
+                    f.stat().st_size for f in entry.rglob("*") if f.is_file()
+                )
+                if not simular:
+                    shutil.rmtree(entry, ignore_errors=False)
+                bytes_liberados += tam
+                arquivos_removidos += 1
+        except (OSError, PermissionError):
+            continue
+
+    return {"bytes_liberados": bytes_liberados, "arquivos_removidos": arquivos_removidos}
+
+
 def limpar_disco(
     executar: bool = True,
     incluir_docker: bool = True,
     incluir_builds: bool = True,
-    limite_pct: int = 80
+    limite_pct: int = 80,
+    incluir_temp: bool = True,
 ) -> dict:
     """Verifica espaço e executa limpeza segura se a partição estiver acima do limite."""
     import psutil
@@ -558,24 +601,31 @@ def limpar_disco(
             "executado": False,
             "motivo": f"Uso de disco ({uso_maximo:.1f}%) abaixo do limite ({limite_pct}%)",
             "uso_maximo_pct": uso_maximo,
-            "particao": particao_critica
+            "particao": particao_critica,
+            "bytes_liberados": 0,
+            "mb_liberados": 0.0,
         }
 
     cfg = carregar_config_bloco1()
     simular = not executar
 
     res_cache = _limpar_caches_navegadores(simular=simular)
+    res_temp = _limpar_temp_usuario(simular=simular) if incluir_temp else {"bytes_liberados": 0, "arquivos_removidos": 0}
     res_docker = _podar_imagens_docker() if incluir_docker else {"sucesso": False, "motivo": "desativado"}
     res_builds = _limpar_builds_antigos(cfg.get("projetos_pastas", []), simular=simular) if incluir_builds else {"pastas_removidas": 0}
 
+    total_bytes = int(res_cache.get("bytes_liberados") or 0) + int(res_temp.get("bytes_liberados") or 0)
     return {
         "executado": True,
         "uso_detectado_pct": uso_maximo,
         "particao": particao_critica,
         "caches_navegador": res_cache,
+        "temp_usuario": res_temp,
         "docker": res_docker,
         "builds": res_builds,
-        "simulado": simular
+        "bytes_liberados": total_bytes,
+        "mb_liberados": round(total_bytes / (1024 * 1024), 2),
+        "simulado": simular,
     }
 
 

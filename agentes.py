@@ -60,6 +60,40 @@ PERFIS: dict[str, PerfilSubagente] = {
         timeout_seg=120.0,
         max_workers=2,
     ),
+    "dev_worktree": PerfilSubagente(
+        id="dev_worktree",
+        nome="Modo Dev (Git Worktree)",
+        descricao="Cria um git worktree isolado, executa verificações permitidas e entrega diff para revisão sem tocar a branch principal.",
+        ferramentas_permitidas=frozenset({
+            "listar_pasta",
+            "ler_arquivo",
+            "procurar_arquivo",
+        }),
+        max_passos=8,
+        timeout_seg=180.0,
+        max_workers=1,
+    ),
+    "lote_pdfs": PerfilSubagente(
+        id="lote_pdfs",
+        nome="Lote de PDFs",
+        descricao="Analisa e pré-visualiza organização de PDFs por data e assunto para aprovação.",
+        ferramentas_permitidas=frozenset({
+            "listar_pasta",
+            "procurar_arquivo",
+        }),
+        max_passos=3,
+        timeout_seg=120.0,
+        max_workers=1,
+    ),
+    "mini_app": PerfilSubagente(
+        id="mini_app",
+        nome="Mini-App Sandbox",
+        descricao="Constrói e publica prévia progressiva de mini-app HTML em sandbox isolado.",
+        ferramentas_permitidas=frozenset(),
+        max_passos=3,
+        timeout_seg=120.0,
+        max_workers=1,
+    ),
 }
 
 _RE_URL = re.compile(r"https?://[^\s<>()\[\]\"']+", re.IGNORECASE)
@@ -397,6 +431,256 @@ def executar_analise_arquivos(
     }
 
 
+def executar_dev_worktree(
+    objetivo: str,
+    *,
+    repo_path: str | None = None,
+    runner: str = "pytest",
+    agente_cli: str = "",
+    modelo_cli: str = "",
+    manter_worktree: bool = False,
+    requer_aprovacao: bool = True,
+    progresso_cb: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    worktree_mod=None,
+) -> dict:
+    """Executa preparação, agente CLI opcional e verificação isolada em um git worktree efêmero."""
+    import uuid
+    import config
+
+    wt_api = worktree_mod
+    if wt_api is None:
+        import worktree_adapter as wt_api
+
+    perfil = PERFIS["dev_worktree"]
+    objetivo_limpo = str(objetivo or "").strip()[:500]
+    if not objetivo_limpo:
+        raise ValueError("Objetivo do modo dev vazio.")
+
+    repo_alvo = str(repo_path or config.BASE).strip()
+    task_id = uuid.uuid4().hex[:10]
+    total_etapas = 4 if str(agente_cli or "").strip() else 3
+    passo = 1
+    _reportar(progresso_cb, "Criando git worktree isolado", passo, total_etapas)
+    if _cancelado(cancel_event):
+        return {"ok": False, "cancelada": True, "resumo": "Execução cancelada."}
+
+    criado = wt_api.criar_worktree(repo_alvo, task_id)
+    wt_dir = criado["worktree"]
+    branch = criado["branch"]
+    agente_res = None
+    try:
+        if _cancelado(cancel_event):
+            return {"ok": False, "cancelada": True, "resumo": "Execução cancelada."}
+        if str(agente_cli or "").strip():
+            passo += 1
+            _reportar(progresso_cb, f"Executando agente CLI ({agente_cli})", passo, total_etapas)
+            agente_res = wt_api.executar_agente_cli(
+                wt_dir,
+                agente_cli,
+                objetivo_limpo,
+                modelo=modelo_cli,
+                timeout_seg=perfil.timeout_seg,
+            )
+            if _cancelado(cancel_event):
+                return {"ok": False, "cancelada": True, "resumo": "Execução cancelada."}
+        passo += 1
+        _reportar(progresso_cb, f"Executando verificação ({runner})", passo, total_etapas)
+        verif = wt_api.executar_verificacao(wt_dir, runner=runner, timeout_seg=perfil.timeout_seg)
+        passo += 1
+        _reportar(progresso_cb, "Coletando diff para revisão", passo, total_etapas)
+        diff_info = wt_api.coletar_diff(wt_dir)
+
+        status_txt = "APROVADA" if verif.get("ok") else "FALHOU"
+        linhas_rel = [
+            f"# Modo Dev (Worktree Isolado): {objetivo_limpo}",
+            "",
+            f"- **Repositório:** `{criado['repo']}`",
+            f"- **Branch isolada:** `{branch}`",
+            f"- **Worktree:** `{wt_dir}`",
+            f"- **Verificação (`{verif.get('runner', runner)}`):** {status_txt} (código {verif.get('returncode')})",
+        ]
+        if agente_res is not None:
+            linhas_rel.append(
+                f"- **Agente CLI (`{agente_res.get('agente')}`):** {'ok' if agente_res.get('ok') else 'falhou'} "
+                f"(código {agente_res.get('returncode')})"
+            )
+        linhas_rel.extend([
+            "",
+            "## Saída da verificação",
+            "```text",
+            (verif.get("stdout") or verif.get("stderr") or "(sem saída)")[:3000],
+            "```",
+            "",
+            "## Alterações (git status / diff)",
+            "```diff",
+            (diff_info.get("diff") or diff_info.get("status_short") or "(árvore limpa, sem alterações pendentes)")[:6000],
+            "```",
+        ])
+        resumo = (
+            f"Worktree '{branch}' preparado e verificado com '{runner}': {status_txt}."
+        )
+        return {
+            "ok": bool(verif.get("ok")),
+            "cancelada": False,
+            "perfil": perfil.id,
+            "resumo": resumo,
+            "relatorio_md": "\n".join(linhas_rel),
+            "worktree": criado,
+            "agente_cli": agente_res,
+            "verificacao": verif,
+            "diff": diff_info,
+            "aguardando_aprovacao": bool(requer_aprovacao),
+            "aprovacao_motivo": "Revisar diff e resultados no Palco e aprovar com Windows Hello/PIN antes de integrar na branch principal." if requer_aprovacao else "",
+            "fontes": [],
+        }
+    finally:
+        if not manter_worktree or _cancelado(cancel_event):
+            try:
+                wt_api.remover_worktree(criado["repo"], wt_dir, branch=branch)
+            except Exception:
+                pass
+
+
+def executar_lote_pdfs(
+    objetivo: str,
+    *,
+    pasta: str = "~/Downloads",
+    aplicar: bool = False,
+    progresso_cb: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    organizar_fn: Callable | None = None,
+) -> dict:
+    """Executa lote de PDFs em segundo plano (prévia para aprovação quando aplicar=False)."""
+    perfil = PERFIS["lote_pdfs"]
+    _reportar(progresso_cb, f"Analisando PDFs em {pasta}", 1, 2)
+    if _cancelado(cancel_event):
+        return {"ok": False, "cancelada": True, "resumo": "Lote de PDFs cancelado."}
+
+    if organizar_fn is None:
+        import disco_ops
+        organizar_fn = disco_ops.organizar_pdf_downloads
+    res = organizar_fn(pasta=pasta, aplicar=bool(aplicar))
+    if _cancelado(cancel_event):
+        return {"ok": False, "cancelada": True, "resumo": "Lote de PDFs cancelado."}
+
+    _reportar(progresso_cb, "Gerando prévia do lote de PDFs", 2, 2)
+    if not res.get("sucesso", True):
+        erro = str(res.get("erro") or "erro ao processar PDFs")
+        return {
+            "ok": False,
+            "cancelada": False,
+            "perfil": perfil.id,
+            "resumo": erro,
+            "relatorio_md": f"# Lote de PDFs\n\nErro: {erro}",
+            "fontes": [],
+        }
+
+    total = int(res.get("total") or 0)
+    renomeados = int(res.get("renomeados") or 0)
+    detalhes = list(res.get("detalhes") or [])
+    aguarda = (not aplicar) and total > 0
+    linhas = [
+        f"# Lote de PDFs: {objetivo}",
+        "",
+        f"- **Pasta:** `{pasta}`",
+        f"- **Encontrados:** {total}",
+        f"- **Aplicados:** {renomeados}",
+        f"- **Modo:** {'execução direta' if aplicar else 'prévia aguardando aprovação'}",
+        "",
+    ]
+    for d in detalhes[:25]:
+        linhas.append(f"- `{d.get('nome_anterior')}` → `{d.get('novo_nome')}`")
+    resumo = (
+        f"Prévia de {total} PDF(s) pronta para aprovação."
+        if aguarda
+        else f"Lote concluído: {total} PDF(s) processado(s), {renomeados} renomeado(s)."
+    )
+    return {
+        "ok": True,
+        "cancelada": False,
+        "perfil": perfil.id,
+        "resumo": resumo,
+        "relatorio_md": "\n".join(linhas),
+        "aguardando_aprovacao": aguarda,
+        "aprovacao_motivo": "Confirmar renomeação do lote de PDFs listada no Palco." if aguarda else "",
+        "artefato": {"pasta": str(pasta)[:120], "total": total, "renomeados": renomeados},
+        "fontes": [],
+    }
+
+
+def executar_mini_app(
+    objetivo: str,
+    *,
+    params: dict | None = None,
+    progresso_cb: Callable[[str, int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """Constroi e publica um Mini-App progressivo no palco e no sandbox local efêmero."""
+    import mini_app_sandbox
+    import palco
+
+    perfil = PERFIS["mini_app"]
+    cfg = dict(params or {})
+    title = str(cfg.get("title") or objetivo or "Mini-App ULTRON").strip()[:120]
+    source_code = str(cfg.get("source_code") or "")
+    requer_aprovacao = bool(cfg.get("requer_aprovacao", False))
+
+    _reportar(progresso_cb, f"Estruturando mini-app '{title}'", 1, 3)
+    res_palco = palco.atualizar_mini_app(None, title, etapa="1/3 · Estrutura inicial", codigo_parcial=source_code[:2000], concluido=False)
+    pid = res_palco.get("id") if isinstance(res_palco, dict) else None
+    if _cancelado(cancel_event):
+        return {"ok": False, "cancelada": True, "resumo": "Mini-app cancelado."}
+
+    _reportar(progresso_cb, "Montando prévia incremental", 2, 3)
+    palco.atualizar_mini_app(pid, title, etapa="2/3 · Prévia pronta", codigo_parcial=source_code, concluido=False)
+    if requer_aprovacao:
+        _reportar(progresso_cb, "Aguardando aprovação humana", 3, 3)
+        return {
+            "ok": True,
+            "cancelada": False,
+            "perfil": perfil.id,
+            "resumo": f"Mini-app '{title}' pronto para revisão no Palco.",
+            "relatorio_md": f"# Mini-App: {title}\n\nPrévia pronta para aprovação humana antes de subir o sandbox.",
+            "aguardando_aprovacao": True,
+            "aprovacao_motivo": "Aprovar execução do Mini-App no sandbox LAN/Tailscale.",
+            "artefato": {"title": title, "runtime": str(cfg.get("runtime") or "html")},
+            "fontes": [],
+        }
+
+    _reportar(progresso_cb, "Subindo servidor sandbox efêmero", 3, 3)
+    criado = mini_app_sandbox.criar_mini_app({**cfg, "title": title})
+    data = criado["data"]
+    palco.atualizar_mini_app(
+        pid,
+        title,
+        etapa="3/3 · Sandbox ativo",
+        codigo_parcial=source_code,
+        url_sandbox=data["url"],
+        concluido=True,
+    )
+    url_base = data["url"].split("?", 1)[0]
+    return {
+        "ok": True,
+        "cancelada": False,
+        "perfil": perfil.id,
+        "resumo": f"Mini-app '{title}' ativo em sandbox ({url_base}).",
+        "relatorio_md": (
+            f"# Mini-App: {title}\n\n"
+            f"- **Sandbox:** `{data['sandbox_id']}`\n"
+            f"- **Endpoint:** `{url_base}`\n"
+            f"- **TTL:** {data['ttl_seconds']}s (expira em `{data['expires_at']}`)\n"
+        ),
+        "artefato": {
+            "sandbox_id": data["sandbox_id"],
+            "endpoint": url_base,
+            "ttl_seconds": data["ttl_seconds"],
+            "expires_at": data["expires_at"],
+        },
+        "fontes": [],
+    }
+
+
 def executar_perfil(
     perfil_id: str,
     objetivo: str,
@@ -405,8 +689,10 @@ def executar_perfil(
     cancel_event: threading.Event | None = None,
     chamar_ia_fn: Callable[[str, str], str] | None = None,
     executar_ferramenta_fn: Callable | None = None,
+    params: dict | None = None,
 ) -> dict:
     chave = str(perfil_id or "").strip().lower()
+    cfg = dict(params or {})
     if chave == "pesquisador":
         return executar_pesquisa_profunda(
             objetivo,
@@ -422,5 +708,32 @@ def executar_perfil(
             cancel_event=cancel_event,
             chamar_ia_fn=chamar_ia_fn,
             executar_ferramenta_fn=executar_ferramenta_fn,
+        )
+    if chave == "dev_worktree":
+        return executar_dev_worktree(
+            objetivo,
+            repo_path=cfg.get("repositorio") or cfg.get("repo_path"),
+            runner=str(cfg.get("runner") or "pytest"),
+            agente_cli=str(cfg.get("agente_cli") or ""),
+            modelo_cli=str(cfg.get("modelo_cli") or ""),
+            manter_worktree=bool(cfg.get("manter_worktree", False)),
+            requer_aprovacao=bool(cfg.get("requer_aprovacao", True)),
+            progresso_cb=progresso_cb,
+            cancel_event=cancel_event,
+        )
+    if chave == "lote_pdfs":
+        return executar_lote_pdfs(
+            objetivo,
+            pasta=str(cfg.get("pasta") or "~/Downloads"),
+            aplicar=bool(cfg.get("aplicar", False)),
+            progresso_cb=progresso_cb,
+            cancel_event=cancel_event,
+        )
+    if chave == "mini_app":
+        return executar_mini_app(
+            objetivo,
+            params=cfg,
+            progresso_cb=progresso_cb,
+            cancel_event=cancel_event,
         )
     raise ValueError(f"Perfil de subagente desconhecido: {perfil_id}")

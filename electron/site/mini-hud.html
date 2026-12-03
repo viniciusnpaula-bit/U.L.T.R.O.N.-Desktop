@@ -36,7 +36,7 @@
       <button type="button" class="island-icon-btn expanded-only" id="hudReturn" title="Abrir janela principal">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14L21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
       </button>
-      <button type="button" class="island-icon-btn expanded-only danger-icon" id="hudQuit" title="Encerrar ULTRON">
+      <button type="button" class="island-icon-btn expanded-only danger-icon" id="hudQuit" title="Encerrar aplicativo">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>
       </button>
     </div>
@@ -45,14 +45,14 @@
   <div class="island-expanded" id="islandExpanded">
     <div class="island-context" id="islandContext">
       <span class="ctx-tag" id="ctxTag">VOZ</span>
-      <span class="ctx-text" id="ctxText">Diga "Ei, Ultron"</span>
+      <span class="ctx-text" id="ctxText">Aguardando comando por voz</span>
       <span class="ctx-dot" id="hudDot"></span>
     </div>
 
     <p class="island-response" id="hudResponse">Pronto em segundo plano.</p>
 
     <form class="island-form" id="islandForm" autocomplete="off">
-      <input id="islandInput" type="text" maxlength="500" spellcheck="false" placeholder='Comando rápido para Ultron...'>
+      <input id="islandInput" type="text" maxlength="500" spellcheck="false" placeholder="Comando rápido...">
       <button type="submit" id="islandSend" title="Enviar comando">↵</button>
     </form>
 
@@ -78,7 +78,7 @@
     </button>
   </div>
 
-  <aside class="core-card" id="coreCard" aria-label="Projeção holográfica do U.L.T.R.O.N.">
+  <aside class="core-card" id="coreCard" aria-label="Projeção holográfica do núcleo">
     <header class="core-card-head">
       <div class="core-card-ident">
         <b id="coreTitle">U.L.T.R.O.N.</b>
@@ -92,7 +92,7 @@
         <button type="button" class="island-icon-btn" id="coreReturn" title="Abrir janela principal">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14L21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
         </button>
-        <button type="button" class="island-icon-btn danger-icon" id="coreQuit" title="Encerrar ULTRON">
+        <button type="button" class="island-icon-btn danger-icon" id="coreQuit" title="Encerrar aplicativo">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>
         </button>
       </div>
@@ -107,10 +107,10 @@
       <p class="core-palco-summary" id="corePalcoSummary"></p>
     </div>
 
-    <p class="core-response" id="coreResponse">Pronto ao seu lado. Diga "Ei, Ultron".</p>
+    <p class="core-response" id="coreResponse">Pronto em segundo plano. Aguardando comando.</p>
 
     <form class="island-form" id="coreForm" autocomplete="off">
-      <input id="coreInput" type="text" maxlength="500" spellcheck="false" placeholder='Pergunte ao Ultron...'>
+      <input id="coreInput" type="text" maxlength="500" spellcheck="false" placeholder="Digite um comando...">
       <button type="submit" id="coreSend" title="Enviar comando">↵</button>
     </form>
 

@@ -154,31 +154,27 @@ _DESPERTARES = {
     "ultron": {
         "canonico": "Ei, ULTRON",
         "nome": "Ultron",
-        "nucleo": r"(?:ultr[oa]n|ultrom|ultra\s*on|altron|utron|utrom)",
+        "nucleo": r"(?:ultr[oa]n|ultrom|outron|oultron|uoltron|hultron|ultra\s*on|ultrao|ultram|ultran|altron|utron|utrom)",
     },
     "jarvis": {
         "canonico": "Ei, JARVIS",
         "nome": "Jarvis",
-        "nucleo": r"(?:j[aá]rvis|jarves|jarvi)",
-    },
-    "edith": {
-        "canonico": "Ei, EDITH",
-        "nome": "Edith",
-        "nucleo": r"(?:[eé]dith|edite|edit)",
+        "nucleo": r"(?:j[aá]rvis|jarves|jarviz|djarvis|javis|jarvi|yarvis|garvis|jarbas)",
     },
     "visao": {
         "canonico": "Ei, VISÃO",
         "nome": "Visão",
-        "nucleo": r"(?:vis[aã]o|vision)",
+        "nucleo": r"(?:vis[aã]o|viz[aã]o|vision|vison|fisao|vizaum)",
     },
 }
 
 
 def perfil_despertar_ativo() -> str:
-    """Devolve o id da identidade ativa ('ultron', 'jarvis', 'edith' ou 'visao')."""
+    """Devolve o id da identidade ativa ('ultron', 'jarvis' ou 'visao')."""
     try:
         import personalidade
-        pid = str(personalidade.carregar().get("id") or "ultron").strip().lower()
+        dados = personalidade.carregar() or {}
+        pid = str(dados.get("perfil") or dados.get("id") or "ultron").strip().lower()
         if pid in _DESPERTARES:
             return pid
     except Exception:
@@ -194,7 +190,7 @@ def nome_despertar(perfil: str | None = None) -> str:
 def regex_wake(perfil: str | None = None) -> re.Pattern:
     pid = perfil if perfil in _DESPERTARES else perfil_despertar_ativo()
     nucleo = _DESPERTARES[pid]["nucleo"]
-    return re.compile(rf"(?:\b(?:ei|hey|oi|ouça|e aí)\b[\s,]*)?\b({nucleo})\b[\s,.!?]*")
+    return re.compile(rf"(?:\b(?:ei|hey|oi|ouça|e aí)\b[\s,]*)?\b({nucleo})\b[\s,.!?]*", re.IGNORECASE)
 
 
 def normalizar_despertar(texto: str, perfil: str | None = None) -> str:

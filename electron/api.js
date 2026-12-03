@@ -173,6 +173,7 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch }) {
       return result;
     },
     tarefasListar: () => request('GET', '/tarefas'),
+    telemetriaResumo: () => request('GET', '/telemetria'),
     tarefaCancelar: id => {
       if (typeof id !== 'string' || !TASK_ID_RE.test(id)) {
         throw new TypeError('Identificador de tarefa inválido.');
@@ -189,6 +190,9 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch }) {
     personalidadeSalvar: valores => request('POST', '/personalidade', valores || {}),
     personalidadeRestaurar: () => request('POST', '/personalidade/restaurar', {}),
     personalidadePrevia: () => request('GET', '/personalidade/previa'),
+    synthesisInfo: () => request('GET', '/synthesis'),
+    synthesisUpdate: data => request('POST', '/synthesis', data || {}),
+    synthesisProvoke: text => request('POST', '/synthesis/provoke', { text: String(text || '') }),
     updateInfo: () => request('GET', '/update'),
     updateCheck: () => request('GET', '/update/check'),
     updateApply: restartAfter => request('POST', '/update/apply', { restart_after: restartAfter === true }),
@@ -236,6 +240,7 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch }) {
     bloco2Status: () => request('GET', '/bloco2'),
     bloco2Salvar: config => request('POST', '/bloco2', config || {}),
     bloco2Executar: (acao, params) => request('POST', '/bloco2/executar', { acao: String(acao), params: params || {} }),
+    mobilePairingQr: () => request('GET', '/mobile/pairing/qr'),
     mobilePairingStatus: () => request('GET', '/mobile/pairing'),
     mobilePairingRotate: (deviceId, killswitchSeparado) => {
       const payload = { killswitch_separado: killswitchSeparado === true };
@@ -245,6 +250,21 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch }) {
     mobilePairingRevoke: deviceId => {
       const payload = typeof deviceId === 'string' && deviceId.trim() ? { device_id: deviceId.trim() } : {};
       return request('POST', '/mobile/pairing/revoke', payload);
+    },
+    telemetrySubscribe: (action, opts = {}) => {
+      if (action !== 'subscribe' && action !== 'unsubscribe') {
+        throw new TypeError('Ação de telemetria inválida.');
+      }
+      const rawInterval = Number(opts?.intervalMs);
+      const intervalMs = Number.isFinite(rawInterval) ? Math.min(5000, Math.max(1000, Math.round(rawInterval))) : 1000;
+      const payload = { action, intervalMs };
+      if (typeof opts?.subscriptionId === 'string' && opts.subscriptionId.trim()) {
+        payload.subscriptionId = opts.subscriptionId.trim().slice(0, 64);
+      }
+      if (typeof opts?.reason === 'string' && opts.reason.trim()) {
+        payload.reason = opts.reason.trim().slice(0, 32);
+      }
+      return request('POST', '/mobile/telemetry/subscribe', payload);
     },
   });
 }

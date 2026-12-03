@@ -104,8 +104,9 @@ class GameActionTests(unittest.TestCase):
         html = (root / "electron" / "site" / "index.html").read_text(encoding="utf-8")
         app = (root / "electron" / "site" / "app.js").read_text(encoding="utf-8")
         self.assertIn('id="themeSwatches"', html)
-        for theme in ("ultron", "jarvis", "amber", "emerald"):
+        for theme in ("ultron", "jarvis", "amber"):
             self.assertIn(f'data-theme="{theme}"', html)
+        self.assertNotIn('data-theme="emerald"', html)
         self.assertIn("localStorage.getItem('ultron-theme')", app)
         self.assertIn("document.documentElement.dataset.theme", app)
 

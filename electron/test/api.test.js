@@ -223,13 +223,43 @@ test('rotas de pareamento mobile usam GET/POST locais esperados', async () => {
     },
   });
 
+  await api.mobilePairingQr();
   await api.mobilePairingStatus();
   await api.mobilePairingRotate('galaxy-a34', false);
   await api.mobilePairingRevoke();
 
   assert.deepEqual(calls, [
+    { url: 'http://127.0.0.1:43873/api/v1/mobile/pairing/qr', method: 'GET', body: null },
     { url: 'http://127.0.0.1:43873/api/v1/mobile/pairing', method: 'GET', body: null },
     { url: 'http://127.0.0.1:43873/api/v1/mobile/pairing/rotate', method: 'POST', body: '{"killswitch_separado":false,"device_id":"galaxy-a34"}' },
     { url: 'http://127.0.0.1:43873/api/v1/mobile/pairing/revoke', method: 'POST', body: '{}' },
+  ]);
+});
+
+test('telemetrySubscribe envia subscribe/unsubscribe 1Hz e rejeita ação inválida', async () => {
+  const calls = [];
+  const api = createApiClient({
+    baseUrl: 'http://127.0.0.1:43873', token: TOKEN,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, body: JSON.parse(init.body) });
+      return Response.json({ subscribed: true, intervalMs: 1000 });
+    },
+  });
+
+  await api.telemetrySubscribe('subscribe', { intervalMs: 1000, subscriptionId: 'sub-1', reason: 'tab_open' });
+  await api.telemetrySubscribe('unsubscribe', { subscriptionId: 'sub-1', reason: 'tab_close' });
+  assert.throws(() => api.telemetrySubscribe('invalid'), /Ação de telemetria inválida/);
+
+  assert.deepEqual(calls, [
+    {
+      url: 'http://127.0.0.1:43873/api/v1/mobile/telemetry/subscribe',
+      method: 'POST',
+      body: { action: 'subscribe', intervalMs: 1000, subscriptionId: 'sub-1', reason: 'tab_open' },
+    },
+    {
+      url: 'http://127.0.0.1:43873/api/v1/mobile/telemetry/subscribe',
+      method: 'POST',
+      body: { action: 'unsubscribe', intervalMs: 1000, subscriptionId: 'sub-1', reason: 'tab_close' },
+    },
   ]);
 });

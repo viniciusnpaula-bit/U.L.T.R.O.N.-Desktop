@@ -7,6 +7,26 @@ import { criarPainelPersonalidade } from './src/personalidade-painel.js';
 import { criarPainelMemoria } from './src/memoria-painel.js';
 import { criarPainelBlocos } from './src/bloco12-painel.js';
 import { renderPalcoNoticias } from './src/palco-noticias.js';
+import { criarPalcoAdaptativo } from './src/adaptive-stage.js';
+import { createSfxPlayer, SFX_EVENTS } from './src/sfx-player.js';
+import { resolveActiveProfile } from './src/stage-modules/profile-adapter.js';
+import { getProfileConfig } from './src/core-ui/profiles-config.js';
+import {
+  SYNTHESIS_DEFAULT_STATE,
+  SYNTHESIS_LINES,
+  createKonamiDetector,
+  createProvocationTracker,
+  getVisibleProfiles,
+  isProfileUnlocked,
+  mergeUnlocksOr,
+  sanitizeSynthesisState,
+} from './src/core-ui/synthesis-protocol.js';
+import {
+  createSynthesisAudio,
+  launchVisionFusionCinematic,
+  runCobaltMicroGlitch,
+  runNexusBackupSequence,
+} from './src/synthesis-cinematics.js';
 
 /* Uma tela só. Nada aqui inventa estado: tudo desenhado vem do núcleo. */
 // Elemento ausente devolve um stub inerte: a interface nunca morre por causa de um id.
@@ -45,9 +65,34 @@ try {
     if (ORB_TELEPORT_OPTIONS.includes(numTele)) orbTeleportSec = numTele;
   }
 } catch {}
-const THEMES = ['ultron', 'jarvis', 'amber', 'emerald'];
-const PERFIL_POR_TEMA = { ultron: 'ultron', jarvis: 'jarvis', amber: 'visao', emerald: 'edith' };
-const TEMA_POR_PERFIL = { ultron: 'ultron', jarvis: 'jarvis', visao: 'amber', edith: 'emerald' };
+const THEMES = ['ultron', 'jarvis', 'amber'];
+const PERFIL_POR_TEMA = { ultron: 'ultron', jarvis: 'jarvis', amber: 'visao' };
+const TEMA_POR_PERFIL = { ultron: 'ultron', jarvis: 'jarvis', visao: 'amber' };
+const SYNTHESIS_STORAGE_KEY = 'ultron-synthesis-state';
+
+function readStoredSynthesis() {
+  try {
+    const raw = localStorage.getItem(SYNTHESIS_STORAGE_KEY);
+    return raw ? sanitizeSynthesisState(JSON.parse(raw)) : sanitizeSynthesisState(SYNTHESIS_DEFAULT_STATE);
+  } catch {
+    return sanitizeSynthesisState(SYNTHESIS_DEFAULT_STATE);
+  }
+}
+
+let synthesisState = readStoredSynthesis();
+const provocationTracker = createProvocationTracker();
+const konamiDetector = createKonamiDetector();
+const synthAudio = createSynthesisAudio();
+let fusionActive = false;
+
+function saveStoredSynthesis(next) {
+  synthesisState = sanitizeSynthesisState(next);
+  try {
+    localStorage.setItem(SYNTHESIS_STORAGE_KEY, JSON.stringify(synthesisState));
+  } catch {}
+  palcoAdaptativo?.setSynthesisState?.(synthesisState);
+  return synthesisState;
+}
 const state = {
   connected: false, paused: false, history: [], commands: new Map(),
   pending: null, status: {}, lastResponse: '',
@@ -70,11 +115,16 @@ async function carregarPosDesbloqueio() {
   }
 }
 const bootScreen = criarTelaCarregamento({
+  getProfile: () => activeProfileConfig(),
   aoTentarNovamente: () => {
     refreshStatus();
     carregarPosDesbloqueio();
   },
   aoConcluir: () => {
+    const cfg = activeProfileConfig();
+    if (!state.lastResponse && $('responseText')) {
+      $('responseText').textContent = cfg.onlineAnnouncement;
+    }
     if ($('commandInput') && !gavetaAberta) $('commandInput').focus();
   },
 });
@@ -104,15 +154,31 @@ function lerModoNucleo() {
   try { return normalizarModo(localStorage.getItem(CHAVE_MODO)); } catch { return '3d'; }
 }
 let modoNucleo = lerModoNucleo();
-const orb = criarOrbe($('orbCanvas'), { modo: modoNucleo });
+const orb = criarOrbe($('orbCanvas'), { modo: modoNucleo, interativo: true });
 const campo = criarCampo($('field'));
 const orbMem = {};
 let orbTimer = null, orbBusy = false;
 orb.iniciar();
 campo.iniciar();
+let palcoAdaptativo = null;
+const sfxPlayer = createSfxPlayer({
+  initialProfile: 'ultron',
+  discreetMode: (() => {
+    try { return localStorage.getItem('ultron-discreet-mode') === 'true'; } catch { return false; }
+  })(),
+});
+
+function perfilAtivo() {
+  const tema = document.documentElement.dataset.theme || 'ultron';
+  return PERFIL_POR_TEMA[tema] || 'ultron';
+}
+
+function activeProfileConfig() {
+  return resolveActiveProfile(document.documentElement.dataset.theme || 'ultron');
+}
 
 function aplicarEstado(status) {
-  const e = estadoDoOrbe(status, orbMem, performance.now());
+  const e = estadoDoOrbe(status, orbMem, performance.now(), perfilAtivo());
   orb.definir(e);
   $('stateWord').textContent = e.rotulo;
   $('stateHint').textContent = e.dica;
@@ -130,27 +196,109 @@ function orbLoop(on) {
 }
 
 /* ── tema ────────────────────────────────────────────────────────────────── */
-const WAKE_POR_TEMA = { ultron: 'Ultron', jarvis: 'Jarvis', amber: 'Visão', emerald: 'Edith' };
 function wakeAtivo() {
-  const tema = document.documentElement.dataset.theme || 'ultron';
-  return WAKE_POR_TEMA[tema] || 'Ultron';
+  return activeProfileConfig().wakeWord;
+}
+
+function aplicarVisibilidadeSintese() {
+  const { jarvis, visao } = synthesisState.unlocks;
+  const mostrarSeletor = getVisibleProfiles(synthesisState).length > 1;
+  if ($('themePillsBar')) $('themePillsBar').hidden = !mostrarSeletor;
+  if ($('themeSwatchesGroup')) $('themeSwatchesGroup').hidden = !mostrarSeletor;
+  if ($('profileIdentitySection')) $('profileIdentitySection').hidden = !mostrarSeletor;
+  if ($('dockProfileSection')) $('dockProfileSection').hidden = !mostrarSeletor;
+  if ($('fishVoiceJarvisRow')) $('fishVoiceJarvisRow').hidden = !jarvis;
+  if ($('fishVoiceVisaoRow')) $('fishVoiceVisaoRow').hidden = !visao;
+
+  for (const el of document.querySelectorAll('[data-theme-pill="jarvis"], [data-theme="jarvis"], [data-profile="jarvis"]')) {
+    el.hidden = !jarvis;
+  }
+  for (const el of document.querySelectorAll('[data-theme-pill="amber"], [data-theme="amber"], [data-profile="visao"]')) {
+    el.hidden = !visao;
+  }
+
+  const emVisao = visao && perfilAtivo() === 'visao';
+  if ($('replaySynthesisRow')) $('replaySynthesisRow').hidden = !emVisao;
+  if ($('replaySynthesisBtn')) $('replaySynthesisBtn').hidden = !emVisao;
+  palcoAdaptativo?.setSynthesisState?.(synthesisState);
+}
+
+function falarSintese(texto) {
+  const clean = String(texto || '').trim();
+  if (!clean) return;
+  if (state.connected && window.ultron?.vozTestar) {
+    window.ultron.vozTestar(clean).catch(() => {});
+    return;
+  }
+  try {
+    if (window.speechSynthesis && typeof SpeechSynthesisUtterance === 'function') {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(clean);
+      u.lang = 'pt-BR';
+      u.pitch = 0.90;
+      u.rate = 0.91;
+      window.speechSynthesis.speak(u);
+    }
+  } catch {}
 }
 
 function applyTheme(theme) {
-  const selected = THEMES.includes(theme) ? theme : 'ultron';
+  let selected = THEMES.includes(theme) ? theme : 'ultron';
+  if (!isProfileUnlocked(synthesisState, selected)) {
+    selected = TEMA_POR_PERFIL[synthesisState.activeProfile] || 'ultron';
+  }
+  const cfg = resolveActiveProfile(selected);
   document.documentElement.dataset.theme = selected;
+  sfxPlayer.setProfile(cfg);
+  if (typeof orb?.definirPersona === 'function') {
+    orb.definirPersona(cfg.id);
+    if (typeof orb.pulsar === 'function') orb.pulsar();
+  }
   try { localStorage.setItem('ultron-theme', selected); } catch {}
   document.querySelectorAll('#themeSwatches .swatch').forEach(node => node.setAttribute('aria-checked', String(node.dataset.theme === selected)));
   document.querySelectorAll('[data-theme-pill]').forEach(node => {
     node.setAttribute('aria-pressed', String(node.dataset.themePill === selected));
   });
-  const wake = WAKE_POR_TEMA[selected] || 'Ultron';
+  if (document.title) document.title = cfg.displayName;
+  const bridgeH1 = document.querySelector?.('.bridge-id h1');
+  if (bridgeH1) bridgeH1.textContent = cfg.displayName;
   const input = $('commandInput');
-  if (input) input.placeholder = `Diga "Ei, ${wake}" ou digite um comando`;
+  if (input) input.placeholder = cfg.inputPlaceholder;
+  const cmdLabel = document.querySelector?.('label[for="commandInput"]');
+  if (cmdLabel) cmdLabel.textContent = `Comando para ${cfg.displayName}`;
   const reply = $('responseText');
-  if (reply && /^Pronto\. Diga "Ei, [^"]+" ou escreva abaixo\.$/.test(reply.textContent.trim())) {
-    reply.textContent = `Pronto. Diga "Ei, ${wake}" ou escreva abaixo.`;
+  if (reply && !state.lastResponse) {
+    reply.textContent = cfg.onlineAnnouncement;
   }
+  const emptyCommsSpan = $('commsEmpty')?.querySelector?.('span');
+  if (emptyCommsSpan) {
+    emptyCommsSpan.textContent = `${cfg.inputPlaceholder} Cada mensagem, de voz ou texto, aparece aqui.`;
+  }
+  const palcoEl = $('palco');
+  if (palcoEl?.setAttribute) palcoEl.setAttribute('aria-label', `Palco de ${cfg.displayName}`);
+  const orbCanvas = $('orbCanvas');
+  if (orbCanvas?.setAttribute) orbCanvas.setAttribute('aria-label', `Núcleo animado de ${cfg.displayName}`);
+  const ctrlLbl = $('activeControlLabel');
+  if (ctrlLbl) ctrlLbl.textContent = `${cfg.displayName} EM CONTROLE ATIVO`;
+  const unlockTitle = $('unlockTitle');
+  if (unlockTitle?.firstChild && unlockTitle.firstChild.nodeType === 3) {
+    unlockTitle.firstChild.textContent = `${cfg.displayName} `;
+  }
+  const voiceCards = $('voiceCards');
+  if (voiceCards?.setAttribute) voiceCards.setAttribute('aria-label', `Voz de ${cfg.displayName}`);
+  const aboutMuted = $('paneAbout')?.querySelector?.('p.muted');
+  if (aboutMuted) {
+    aboutMuted.textContent = `Opcional. Define como ${cfg.displayName} chama você e registra suas preferências.`;
+  }
+  const quitBtn = $('quitAppButton');
+  if (quitBtn) quitBtn.textContent = `encerrar ${cfg.shortDockLabel}`;
+  const updateBtn = $('updateAction');
+  if (updateBtn && !updateUi?.busy) updateBtn.textContent = `atualizar ${cfg.shortDockLabel}`;
+  const defaultVoiceOpt = $('voiceSelect')?.querySelector?.('option[value=""]');
+  if (defaultVoiceOpt) defaultVoiceOpt.textContent = `voz padrão (${cfg.displayName})`;
+  if (state.status) aplicarEstado(state.status);
+  palcoAdaptativo?.setTheme(selected);
+  aplicarVisibilidadeSintese();
   publishHudSnapshot();
 }
 
@@ -200,13 +348,19 @@ function publishHudSnapshot() {
     ? Math.min(100, Math.round(level / threshold * 100))
     : 0;
   const palcoAtual = state.palco || st.palco || null;
+  const cfg = activeProfileConfig();
   window.ultron.publishHudSnapshot({
     core: typeof st.core_running === 'boolean' ? (st.core_running ? 'Online' : 'Parado') : 'Indisponível',
     api: typeof st.api_running === 'boolean' ? (st.api_running ? 'Conectada' : 'Parada') : 'Indisponível',
     microphone: $('micVal')?.textContent || 'Indisponível',
     response: state.lastResponse || 'Indisponível',
     theme: document.documentElement.dataset.theme || 'ultron',
-    wake: wakeAtivo(),
+    persona: cfg.id,
+    displayName: cfg.displayName,
+    speakingHudCaption: cfg.speakingHudCaption,
+    inputPlaceholder: cfg.inputPlaceholder,
+    discreetMode: sfxPlayer.isDiscreetMode(),
+    wake: cfg.wakeWord,
     islandStyle,
     islandMode,
     islandPos,
@@ -285,7 +439,8 @@ function bolha(turno) {
   const head = document.createElement('div');
   head.className = 'msg-head';
   const quem = document.createElement('span');
-  quem.textContent = usuario ? (turno.source === 'texto' ? 'você · escrito' : 'você · voz') : 'ultron';
+  const activeSpeaker = activeProfileConfig().shortDockLabel.toLowerCase();
+  quem.textContent = usuario ? (turno.source === 'texto' ? 'você · escrito' : 'você · voz') : activeSpeaker;
   const ponto = document.createElement('i');
   const time = document.createElement('time');
   time.textContent = horaDe(turno.at);
@@ -328,7 +483,11 @@ function renderTurnos(turnos) {
     const vazio = document.createElement('div');
     vazio.className = 'comms-empty';
     vazio.id = 'commsEmpty';
-    vazio.innerHTML = '<b>Ainda não há mensagens.</b><span>Diga "Ei, Ultron" ou escreva abaixo. Cada mensagem, de voz ou texto, aparece aqui.</span>';
+    const tituloVazio = document.createElement('b');
+    tituloVazio.textContent = 'Ainda não há mensagens.';
+    const descVazio = document.createElement('span');
+    descVazio.textContent = `${activeProfileConfig().inputPlaceholder} Cada mensagem, de voz ou texto, aparece aqui.`;
+    vazio.append(tituloVazio, descVazio);
     lista.append(vazio);
     $('commsCount').textContent = '0 mensagens';
     return;
@@ -422,43 +581,67 @@ function pintarTarefas() {
   const contador = $('tasksCount');
   if (!card || !lista) return;
   lista.replaceChildren();
-  const visiveis = state.tasks.slice(0, 5);
-  const ativas = state.tasks.filter(t => t && (t.status === 'executando' || t.status === 'na_fila')).length;
+  const visiveis = state.tasks.slice(0, 8);
+  const emAndamento = visiveis.filter(t => t && (t.status === 'executando' || t.status === 'na_fila'));
+  const aguardando = visiveis.filter(t => t && t.status === 'aguardando_aprovacao');
+  const concluidas = visiveis.filter(t => t && t.status !== 'executando' && t.status !== 'na_fila' && t.status !== 'aguardando_aprovacao');
   card.hidden = visiveis.length === 0;
   if (contador) {
-    contador.textContent = ativas > 0 ? `${ativas} ativa${ativas === 1 ? '' : 's'}` : `${visiveis.length} recente${visiveis.length === 1 ? '' : 's'}`;
-    contador.dataset.state = ativas > 0 ? 'on' : 'off';
-  }
-  for (const tarefa of visiveis) {
-    const row = document.createElement('div');
-    row.className = `task-item is-${String(tarefa.status || 'desconhecido')}`;
-    const head = document.createElement('div');
-    head.className = 'task-head';
-    const titulo = document.createElement('b');
-    titulo.textContent = String(tarefa.perfil_nome || tarefa.perfil || 'Subagente');
-    const st = document.createElement('span');
-    st.className = 'task-status';
-    st.textContent = String(tarefa.status || '');
-    head.append(titulo, st);
-
-    const obj = document.createElement('p');
-    obj.className = 'task-obj';
-    obj.textContent = String(tarefa.objetivo || '');
-
-    const etapa = document.createElement('small');
-    etapa.className = 'task-stage';
-    etapa.textContent = String(tarefa.etapa || tarefa.resumo || '');
-
-    row.append(head, obj, etapa);
-    if (tarefa.status === 'executando' || tarefa.status === 'na_fila') {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'ghost tiny task-cancel';
-      btn.textContent = 'cancelar';
-      btn.onclick = () => cancelarTarefa(tarefa.id);
-      row.append(btn);
+    if (aguardando.length > 0 && emAndamento.length > 0) {
+      contador.textContent = `${aguardando.length} aguardando · ${emAndamento.length} ativa${emAndamento.length === 1 ? '' : 's'}`;
+    } else if (aguardando.length > 0) {
+      contador.textContent = `${aguardando.length} aguardando`;
+    } else if (emAndamento.length > 0) {
+      contador.textContent = `${emAndamento.length} ativa${emAndamento.length === 1 ? '' : 's'}`;
+    } else {
+      contador.textContent = `${visiveis.length} recente${visiveis.length === 1 ? '' : 's'}`;
     }
-    lista.append(row);
+    contador.dataset.state = (emAndamento.length > 0 || aguardando.length > 0) ? 'on' : 'off';
+  }
+  const grupos = [
+    ['Em andamento', emAndamento],
+    ['Aguardando aprovação', aguardando],
+    ['Concluído', concluidas],
+  ];
+  for (const [rotulo, itens] of grupos) {
+    if (!itens.length) continue;
+    const grp = document.createElement('div');
+    grp.className = 'task-group-title';
+    grp.textContent = rotulo;
+    lista.append(grp);
+    for (const tarefa of itens) {
+      const row = document.createElement('div');
+      row.className = `task-item is-${String(tarefa.status || 'desconhecido')}`;
+      const head = document.createElement('div');
+      head.className = 'task-head';
+      const titulo = document.createElement('b');
+      titulo.textContent = String(tarefa.perfil_nome || tarefa.perfil || 'Subagente');
+      const st = document.createElement('span');
+      st.className = 'task-status';
+      st.textContent = tarefa.status === 'aguardando_aprovacao' ? 'aprovação' : String(tarefa.status || '');
+      head.append(titulo, st);
+
+      const obj = document.createElement('p');
+      obj.className = 'task-obj';
+      obj.textContent = String(tarefa.objetivo || '');
+
+      const etapa = document.createElement('small');
+      etapa.className = 'task-stage';
+      etapa.textContent = tarefa.status === 'aguardando_aprovacao' && tarefa.aprovacao_motivo
+        ? String(tarefa.aprovacao_motivo)
+        : String(tarefa.etapa || tarefa.resumo || '');
+
+      row.append(head, obj, etapa);
+      if (tarefa.status === 'executando' || tarefa.status === 'na_fila') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ghost tiny task-cancel';
+        btn.textContent = 'cancelar';
+        btn.onclick = () => cancelarTarefa(tarefa.id);
+        row.append(btn);
+      }
+      lista.append(row);
+    }
   }
 }
 
@@ -535,12 +718,31 @@ function connection(online) {
   publishHudSnapshot();
 }
 
+let wasSpeakingHud = false;
 function updateStatus(data) {
   const sessaoAntes = state.status.session_desbloqueada;
   data = state.status = { ...state.status, ...data };
   state.connected = data.api_running === true && data.core_running === true;
   state.paused = data.microphone_paused === true;
+  const speakingNow = data.speaking === true;
+  if (!wasSpeakingHud && speakingNow) {
+    sfxPlayer.play(SFX_EVENTS.ttsStart);
+  } else if (wasSpeakingHud && !speakingNow) {
+    sfxPlayer.play(SFX_EVENTS.ttsEnd);
+  }
+  wasSpeakingHud = speakingNow;
+  if (typeof data.execution_route === 'string' || typeof data.last_route === 'string') {
+    palcoAdaptativo?.setExecutionRoute?.(data.execution_route || data.last_route);
+  }
+  const emJogo = data.fullscreen_active === true;
+  document.documentElement.dataset.gameMode = emJogo ? 'on' : 'off';
+  orb.definirPausaJogo?.(emJogo);
+  campo.definirPausaJogo?.(emJogo);
+  palcoAdaptativo?.setGamePaused?.(emJogo);
   sincronizarPalco(data.palco || null);
+  palcoAdaptativo?.onStatus(data);
+  atualizarControleAtivo(data.active_control || null);
+  if (data.mobile_connection) atualizarBotaoParear(data.mobile_connection);
   desbloqueio.definirSessao(data.session_desbloqueada === true);
   const sessaoBotao = $('sessionButton');
   sessaoBotao.textContent = data.session_desbloqueada === true ? 'liberado' : 'bloqueado';
@@ -586,7 +788,8 @@ function updateStatus(data) {
   bar.style.width = `${percent ?? 0}%`;
   meter.classList.toggle('live', percent !== null && !state.paused);
   setMetric('micLevelVal', percent === null ? '--' : `${percent}%`);
-  const detalheMic = data.microphone_error || (state.paused ? 'Escuta pausada' : data.microphone_capturing ? 'Capturando áudio' : data.microphone_state || 'indisponível');
+  const cfgAtivo = activeProfileConfig();
+  const detalheMic = data.microphone_error || (state.paused ? 'Escuta pausada' : speakingNow ? cfgAtivo.speakingHudCaption : data.microphone_capturing ? 'Capturando áudio' : data.microphone_state || 'indisponível');
   if ($('micDetail')) $('micDetail').textContent = detalheMic;
   // #voiceSubStatus vive dentro do #reply[aria-live]: só escrever quando muda,
   // senão o polling de 750ms reanuncia a mesma frase a cada tique.
@@ -716,12 +919,11 @@ function palcoAviso(texto) {
   return aviso;
 }
 
-function esconderPalco({ avisar = false } = {}) {
-  if (state.palco?.id) state.palcoIgnorado = state.palco.id;
+function ocultarPalcoVisual() {
   state.palco = null;
   palcoSomLigado = false;
   const painel = $('palco');
-  $('chamber').dataset.palco = 'off';
+  if (!palcoAdaptativo?.hasTabs()) $('chamber').dataset.palco = 'off';
   $('palcoSound').hidden = true;
   $('palcoSound').disabled = false;
   $('palcoSound').textContent = 'som';
@@ -749,10 +951,21 @@ function esconderPalco({ avisar = false } = {}) {
     painel.classList.add('saindo');
     palcoSaindo = setTimeout(terminar, 150);
   }
+}
+
+function esconderPalco({ avisar = false } = {}) {
+  const prevId = state.palco?.id;
+  if (prevId) state.palcoIgnorado = prevId;
+  if (prevId && palcoAdaptativo?.hasTabs()) {
+    palcoAdaptativo.closeTab(prevId);
+    if (!palcoAdaptativo.hasTabs()) ocultarPalcoVisual();
+  } else if (!palcoAdaptativo?.hasNonBackendTab?.()) {
+    ocultarPalcoVisual();
+  }
   if (avisar) transport.palcoFechar().catch(() => {});
 }
 
-function mostrarPalco(dados) {
+function renderPalcoBackend(dados) {
   if (!dados || typeof dados !== 'object') return;
   const tipo = Object.hasOwn(PALCO_ROTULO, dados.tipo) ? dados.tipo : '';
   if (!tipo) return;
@@ -873,6 +1086,16 @@ function mostrarPalco(dados) {
   $('chamber').dataset.palco = 'on';
 }
 
+function mostrarPalco(dados) {
+  if (!dados || typeof dados !== 'object') return;
+  if (palcoAdaptativo) {
+    const bargeIn = Boolean(state.status.speaking || palcoAdaptativo.hasTabs());
+    palcoAdaptativo.openBackendCard(dados, { bargeIn });
+    return;
+  }
+  renderPalcoBackend(dados);
+}
+
 function palcoSom() {
   if (!state.palco || state.palco.tipo !== 'video' || palcoSomLigado) return;
   const botao = $('palcoSound');
@@ -905,7 +1128,7 @@ function palcoSom() {
 function sincronizarPalco(dados) {
   if (!dados) {
     state.palcoIgnorado = null;
-    if (state.palco) esconderPalco();
+    if (state.palco && !palcoAdaptativo?.hasNonBackendTab?.()) esconderPalco();
     return;
   }
   if (state.palco && state.palco.id === dados.id) return;
@@ -914,6 +1137,10 @@ function sincronizarPalco(dados) {
 }
 
 function fecharPalco() {
+  if (palcoAdaptativo?.hasTabs()) {
+    palcoAdaptativo.closeActiveOrAll();
+    return;
+  }
   if (!state.palco) return;
   esconderPalco({ avisar: true });
 }
@@ -935,6 +1162,10 @@ function handleEvent(event) {
   if (event.event === 'CONVERSATION_TURN') {
     const turno = event.data || {};
     adicionarTurno({ role: turno.role, text: turno.text, source: turno.source || 'voz', at: turno.at || Date.now() / 1000 });
+    if (turno.role === 'user' && turno.source !== 'texto' && turno.text) {
+      const bargeIn = Boolean(state.status.speaking || palcoAdaptativo?.hasTabs?.());
+      palcoAdaptativo?.handleVoiceOrText(turno.text, { fromVoice: true, bargeIn });
+    }
   }
   if (event.event === 'CONFIRMATION_REQUIRED') confirmation(event);
   if (event.event === 'SESSION_LOCKED') sessaoBloqueada();
@@ -942,6 +1173,38 @@ function handleEvent(event) {
   if (event.event === 'PALCO_SHOW') mostrarPalco(event.data || {});
   if (event.event === 'PALCO_HIDE') esconderPalco();
   if (event.event === 'TASK_UPDATE') atualizarTarefaLocal(event.data);
+  if (event.event === 'CONTROL_ACTIVE') atualizarControleAtivo(event.data);
+  if (event.event === 'TELEMETRY_SAMPLE') {
+    palcoAdaptativo?.onMobileTelemetrySample?.(event.data);
+  }
+  if (event.event === 'SFX_EVENT') {
+    const cue = event.data?.sfxEvent || event.data?.event;
+    if (cue) sfxPlayer.play(cue);
+  }
+  if (event.event === 'WAKE_DETECTED') {
+    sfxPlayer.play(SFX_EVENTS.wakeDetected);
+  }
+  if (event.event === 'SPEECH_END') {
+    sfxPlayer.play(SFX_EVENTS.speechEnd);
+  }
+  if (event.event === 'SYNTHESIS_STATE') {
+    const remoteState = event.data?.state;
+    if (remoteState) {
+      const merged = mergeUnlocksOr(synthesisState, remoteState).state;
+      saveStoredSynthesis(merged);
+      aplicarVisibilidadeSintese();
+      if (merged.activeProfile && isProfileUnlocked(merged, merged.activeProfile)) {
+        const targetTheme = TEMA_POR_PERFIL[merged.activeProfile] || 'ultron';
+        if (document.documentElement.dataset.theme !== targetTheme) {
+          applyTheme(targetTheme);
+          pintarPerfil(merged.activeProfile);
+        }
+      }
+    }
+  }
+  if (event.event === 'SYNTHESIS_EVENT') {
+    executarEfeitoProvocacao(event.data, { speak: false });
+  }
   if (event.event === 'COMMAND_RESULT') {
     const workflowId = event.data?.workflow_id;
     if (typeof workflowId === 'string') {
@@ -961,6 +1224,10 @@ function handleEvent(event) {
     }
     const command = state.commands.get(event.request_id) || 'comando por voz';
     state.commands.delete(event.request_id);
+    if (event.data?.execution_route || event.data?.route) {
+      palcoAdaptativo?.setExecutionRoute?.(event.data.execution_route || event.data.route);
+    }
+    sfxPlayer.play(SFX_EVENTS.actionDone);
     const value = event.data?.response;
     const text = typeof value === 'string' && value ? value : 'O núcleo recebeu o comando.';
     responder(text);
@@ -972,10 +1239,138 @@ function handleEvent(event) {
   }
 }
 
+function atualizarControleAtivo(ctrl) {
+  const frame = $('activeControlFrame');
+  const label = $('activeControlLabel');
+  if (!frame) return;
+  const ativo = Boolean(ctrl && ctrl.ativo);
+  frame.hidden = !ativo;
+  if (label) {
+    const name = activeProfileConfig().displayName;
+    const acao = ativo && typeof ctrl?.acao === 'string' && ctrl.acao ? ctrl.acao : '';
+    label.textContent = acao ? `${name} EM CONTROLE ATIVO · ${acao}` : `${name} EM CONTROLE ATIVO`;
+  }
+}
+
 /* ── envio ───────────────────────────────────────────────────────────────── */
+async function executarEfeitoProvocacao(res, { speak = true } = {}) {
+  if (!res || !res.handled) return;
+  if (res.stage === 1) {
+    palcoAdaptativo?.triggerColoredShockwave?.('#D92332');
+    orb?.pulsar?.();
+    responder(res.reply);
+    if (speak) falarSintese(res.reply);
+    return;
+  }
+  if (res.stage === 2) {
+    await runCobaltMicroGlitch({
+      chamberEl: $('chamber'),
+      coreEl: $('core'),
+      audio: synthAudio,
+      durationMs: 165,
+    });
+    responder(res.reply);
+    if (speak) falarSintese(res.reply);
+    return;
+  }
+  if (res.stage === 3) {
+    const merged = mergeUnlocksOr(synthesisState, res.state || {
+      activeProfile: 'jarvis',
+      unlocks: { ...synthesisState.unlocks, jarvis: true },
+      lastSyncTimestamp: Date.now(),
+    }).state;
+    merged.activeProfile = 'jarvis';
+    saveStoredSynthesis(merged);
+    sfxPlayer.play(SFX_EVENTS.jarvisTakeover, { profile: 'jarvis' });
+    await runNexusBackupSequence({
+      doc: document,
+      overlayEl: $('nexusBackupOverlay'),
+      terminalEl: $('nexusTerminalLines'),
+      coreEl: $('core'),
+      audio: synthAudio,
+      lines: res.terminal_lines,
+      onSwitchToJarvis: async () => {
+        aplicarVisibilidadeSintese();
+        await sincronizarTemaEPerfil('jarvis');
+      },
+      onTriggerShockwave: color => palcoAdaptativo?.triggerColoredShockwave?.(color),
+      onSpeakJarvis: texto => {
+        responder(texto);
+        if (speak) falarSintese(texto);
+      },
+      onComplete: () => {
+        aplicarVisibilidadeSintese();
+      },
+    });
+  }
+}
+
+async function iniciarCinematicaVisao({ replay = false } = {}) {
+  if (fusionActive) return;
+  if (!synthesisState.unlocks.jarvis) {
+    palcoAdaptativo?.triggerColoredShockwave?.('#D92332');
+    orb?.pulsar?.();
+    responder(SYNTHESIS_LINES.lockedFusion);
+    falarSintese(SYNTHESIS_LINES.lockedFusion);
+    return;
+  }
+  fusionActive = true;
+  sfxPlayer.play(SFX_EVENTS.visionFusion, { profile: 'visao' });
+  launchVisionFusionCinematic({
+    doc: document,
+    win: window,
+    overlayEl: $('visionFusionOverlay'),
+    onSpeakVision: text => falarSintese(text),
+    onComplete: async () => {
+      fusionActive = false;
+      const unlockedState = saveStoredSynthesis({
+        activeProfile: 'visao',
+        unlocks: { jarvis: true, visao: true },
+        lastSyncTimestamp: Date.now(),
+      });
+      if (!replay && state.connected && transport.synthesisUpdate) {
+        try {
+          await transport.synthesisUpdate({ unlock: 'visao', activeProfile: 'visao' });
+        } catch {}
+      } else if (state.connected && transport.synthesisUpdate) {
+        try {
+          await transport.synthesisUpdate({ activeProfile: 'visao' });
+        } catch {}
+      }
+      aplicarVisibilidadeSintese();
+      sincronizarTemaEPerfil(TEMA_POR_PERFIL[unlockedState.activeProfile] || 'amber');
+      responder(SYNTHESIS_LINES.visionAwakening);
+      carregarPersonalidade();
+    },
+  });
+}
+
 async function send(text) {
   text = String(text || '').trim();
   if (!text) return false;
+  if (!synthesisState.unlocks.jarvis) {
+    let prov = null;
+    if (state.connected && transport.synthesisProvoke) {
+      try { prov = await transport.synthesisProvoke(text); } catch { prov = null; }
+    }
+    if (!prov) {
+      prov = provocationTracker.evaluate(text, synthesisState);
+    } else if (!prov.handled) {
+      prov = null;
+    }
+    if (prov && prov.handled) {
+      adicionarTurno({ role: 'user', text, source: 'texto', at: Date.now() / 1000 });
+      adicionarTurno({ role: 'assistant', text: prov.reply, source: 'nucleo', at: Date.now() / 1000 });
+      await executarEfeitoProvocacao(prov, { speak: true });
+      return true;
+    }
+  }
+  if (palcoAdaptativo?.handleVoiceOrText(text, { fromVoice: false, bargeIn: Boolean(state.status.speaking || palcoAdaptativo?.hasTabs?.()) })) {
+    adicionarTurno({ role: 'user', text, source: 'texto', at: Date.now() / 1000 });
+    responder('Interface adaptativa atualizada.');
+    sfxPlayer.play(SFX_EVENTS.actionDone);
+    return true;
+  }
   if (!state.connected) { toast('O núcleo está desconectado.'); return false; }
   state.writing += 1;
   adicionarTurno({ role: 'user', text, source: 'texto', at: Date.now() / 1000 });
@@ -1000,7 +1395,8 @@ async function toggleMicrophone() {
     const result = await transport.setMicrophonePaused(!state.paused);
     state.paused = result.paused;
     updateStatus({ core_running: true, microphone_paused: state.paused, microphone_state: state.paused ? 'pausado' : 'ativo' });
-    toast(state.paused ? 'Escuta pausada.' : `Escuta retomada. Diga "Ei, ${wakeAtivo()}".`);
+    const cfg = activeProfileConfig();
+    toast(state.paused ? 'Escuta pausada.' : `Escuta retomada. ${cfg.inputPlaceholder}`);
   } catch (error) { toast(`Não foi possível alterar o microfone: ${error.message}`); }
 }
 
@@ -1124,7 +1520,7 @@ async function carregarVoz() {
     select.replaceChildren();
     const padrao = document.createElement('option');
     padrao.value = '';
-    padrao.textContent = 'voz padrão do ULTRON';
+    padrao.textContent = `voz padrão (${activeProfileConfig().displayName})`;
     select.append(padrao);
     for (const voz of vozCache.vozes || []) {
       const opcao = document.createElement('option');
@@ -1153,7 +1549,33 @@ async function carregarVoz() {
         ? `modo: ${modoAtual} · Gemini Live disponível`
         : `modo: ${modoAtual} · adicione GEMINI_API_KEY no Cofre para ativar Gemini Live`;
     }
-    $('voiceActive').textContent = `voz ativa: ${vozCache.ativas?.id || atual || '--'} · modo: ${modoAtual}`;
+    const vozesNuvem = vozCache.preferencias?.vozes_nuvem || {};
+    for (const [perfil, elId] of [
+      ['ultron', 'fishVoiceUltron'],
+      ['jarvis', 'fishVoiceJarvis'],
+      ['visao', 'fishVoiceVisao'],
+    ]) {
+      const campo = $(elId);
+      if (campo) campo.value = vozesNuvem[perfil] || '';
+    }
+    const nuvemAtiva = vozCache.ativas?.nuvem_ativa === true;
+    const chaveNuvemOk = vozCache.ativas?.nuvem_chave_configurada === true;
+    const perfilAtivo = String(vozCache.ativas?.perfil || 'ultron').toUpperCase();
+    const nuvemIdAtivo = vozCache.ativas?.nuvem_id || '';
+    const fishStatus = $('fishVoiceStatus');
+    if (fishStatus) {
+      fishStatus.className = `micro nano ${nuvemAtiva ? 'ok' : ''}`;
+      if (!chaveNuvemOk) {
+        fishStatus.textContent = 'chave Fish Audio ausente (configure VOZ_NUVEM_CHAVE no Cofre ou .env).';
+      } else if (nuvemAtiva) {
+        fishStatus.textContent = `Fish Audio pronto para ${perfilAtivo} (ID: ${nuvemIdAtivo.slice(0, 12)}…).`;
+      } else {
+        fishStatus.textContent = `chave Fish Audio configurada · sem ID para ${perfilAtivo} (usando Edge TTS).`;
+      }
+    }
+    $('voiceActive').textContent = nuvemAtiva
+      ? `voz ativa: Fish Audio (${perfilAtivo}) · reserva: ${vozCache.ativas?.id || atual || '--'} · modo: ${modoAtual}`
+      : `voz ativa: ${vozCache.ativas?.id || atual || '--'} · modo: ${modoAtual}`;
   } catch (error) {
     vozNota(`não consegui ler as vozes (${error.message})`, 'err');
   }
@@ -1212,7 +1634,8 @@ async function testarMicrofone() {
 async function testarVoz() {
   vozNota('gerando o áudio de teste…');
   try {
-    const r = await window.ultron.vozTestar('Ultrason, teste de voz concluído.');
+    const cfg = activeProfileConfig();
+    const r = await window.ultron.vozTestar(`${cfg.displayName}, teste de voz concluído.`);
     if (r.ok) vozNota(`${r.aviso || ''} voz: ${r.voz?.id || '--'}`, 'ok');
     else vozNota(r.erro || 'não consegui falar', 'err');
   } catch (error) {
@@ -1232,10 +1655,41 @@ async function salvarVoz() {
   }
 }
 
+async function salvarVozesNuvem() {
+  const vozes_nuvem = {
+    ultron: ($('fishVoiceUltron')?.value || '').trim(),
+    jarvis: ($('fishVoiceJarvis')?.value || '').trim(),
+    visao: ($('fishVoiceVisao')?.value || '').trim(),
+  };
+  const statusEl = $('fishVoiceStatus');
+  if (Object.values(vozes_nuvem).some(v => /\s/.test(v))) {
+    if (statusEl) {
+      statusEl.className = 'micro nano err';
+      statusEl.textContent = 'os IDs do Fish Audio não podem conter espaços.';
+    }
+    return;
+  }
+  try {
+    await window.ultron.vozSalvar({ vozes_nuvem });
+    await carregarVoz();
+    vozNota('IDs Fish Audio por personalidade salvos.', 'ok');
+  } catch (error) {
+    if (statusEl) {
+      statusEl.className = 'micro nano err';
+      statusEl.textContent = `não consegui salvar os IDs (${error.message})`;
+    }
+    vozNota(`não consegui salvar os IDs Fish Audio (${error.message})`, 'err');
+  }
+}
+
 /* ── personalidade: identidade, jeito, dados do usuário e saudação ────────── */
 const painelPersonalidade = criarPainelPersonalidade({
   $,
-  onPerfilMudou: perfil => applyTheme(TEMA_POR_PERFIL[perfil] || 'ultron'),
+  onPerfilMudou: perfil => {
+    applyTheme(TEMA_POR_PERFIL[perfil] || 'ultron');
+    carregarVoz();
+  },
+  isProfileUnlocked: perfil => isProfileUnlocked(synthesisState, perfil),
 });
 const pintarPerfil = painelPersonalidade.pintarPerfil;
 const selecionarPerfil = painelPersonalidade.selecionarPerfil;
@@ -1245,10 +1699,15 @@ const alternarSaudacao = painelPersonalidade.alternarSaudacao;
 const previaPersonalidade = painelPersonalidade.previaPersonalidade;
 const restaurarPersonalidade = painelPersonalidade.restaurarPersonalidade;
 
-function sincronizarTemaEPerfil(tema) {
+async function sincronizarTemaEPerfil(tema) {
+  const perfilAlvo = PERFIL_POR_TEMA[tema] || 'ultron';
+  if (!isProfileUnlocked(synthesisState, perfilAlvo)) return;
   applyTheme(tema);
-  const perfil = PERFIL_POR_TEMA[tema];
-  if (perfil) selecionarPerfil(perfil);
+  saveStoredSynthesis({ ...synthesisState, activeProfile: perfilAlvo, lastSyncTimestamp: Date.now() });
+  if (state.connected && transport.synthesisUpdate) {
+    transport.synthesisUpdate({ activeProfile: perfilAlvo }).catch(() => {});
+  }
+  await selecionarPerfil(perfilAlvo);
 }
 
 /* abas internas: voz · jeito · microfone · sobre você */
@@ -1542,7 +2001,7 @@ function progresso(percent) {
 function botaoAtualizar(estado) {
   const botao = $('updateAction');
   botao.disabled = estado === 'ocupado';
-  botao.textContent = estado === 'ocupado' ? 'atualizando…' : 'atualizar ULTRON';
+  botao.textContent = estado === 'ocupado' ? 'atualizando…' : `atualizar ${activeProfileConfig().shortDockLabel}`;
 }
 
 function mostrarVersao(info) {
@@ -1606,7 +2065,7 @@ async function acompanharAtualizacao() {
 /* Passo 3: perguntar antes de reiniciar (com opção de depois). */
 function pedirReinicio(job) {
   const versao = job?.version ? ` ${job.version}` : '';
-  if (window.confirm(`Atualização${versao} aplicada.\n\nReiniciar o ULTRON agora para concluir?`)) {
+  if (window.confirm(`Atualização${versao} aplicada.\n\nReiniciar ${activeProfileConfig().displayName} agora para concluir?`)) {
     reiniciarAgora();
   } else {
     updateLinha('reinicie quando quiser para concluir', 'warn');
@@ -1856,7 +2315,15 @@ $('factsSearch').addEventListener('keydown', event => { if (event.key === 'Enter
 $('testMic').onclick = testarMicrofone;
 $('testVoice').onclick = testarVoz;
 $('saveVoice').onclick = salvarVoz;
-document.querySelectorAll('[data-profile]').forEach(node => node.onclick = () => selecionarPerfil(node.dataset.profile));
+if ($('saveFishVoices')) $('saveFishVoices').onclick = salvarVozesNuvem;
+document.querySelectorAll('[data-profile]').forEach(node => node.onclick = () => {
+  const p = node.dataset.profile;
+  if (!isProfileUnlocked(synthesisState, p)) return;
+  selecionarPerfil(p);
+});
+if ($('replaySynthesisBtn')) {
+  $('replaySynthesisBtn').onclick = () => iniciarCinematicaVisao({ replay: true });
+}
 $('savePersonality').onclick = () => salvarPersonalidade({ usuario: true, saudacao: true });
 $('greetingToggle').onclick = alternarSaudacao;
 $('tabVoice').onclick = () => mostrarAba('voz');
@@ -1914,10 +2381,19 @@ $('openSettings').onclick = () => drawer(!gavetaAberta);
 
 /* ── pareamento rápido com o celular (fora das configurações) ─────────────── */
 let mobilePairLinkAtual = '';
+let mobilePairDadosAtual = null;
+let mobilePairModoAtivo = 'lan';
+let mobilePairFirewallCmd = '';
+
 function limparQrPareamento() {
   mobilePairLinkAtual = '';
+  mobilePairDadosAtual = null;
+  mobilePairFirewallCmd = '';
   $('mobilePairQrImg').removeAttribute('src');
   $('mobilePairQrBox').hidden = true;
+  $('mobilePairModeRow').hidden = true;
+  $('mobilePairFirewall').hidden = true;
+  $('mobilePairCopyFirewall').hidden = true;
   $('mobilePairCopyLink').hidden = true;
   $('mobilePairManual').hidden = true;
   $('mobilePairManual').open = false;
@@ -1925,88 +2401,183 @@ function limparQrPareamento() {
   $('mobilePairManualDevice').textContent = '--';
   $('mobilePairManualSecret').textContent = '--';
 }
+
 function atualizarBotaoParear(info) {
-  const conectado = Boolean(info && info.configured);
+  const conn = info?.connection || (typeof info?.connected === 'boolean' ? info : null);
+  const configured = Boolean(info?.configured || conn?.configured || info?.device_id);
+  const conectado = Boolean(conn?.connected);
   const btn = $('pairPhoneButton');
-  btn.dataset.state = conectado ? 'on' : 'off';
-  btn.textContent = conectado ? 'celular pareado' : 'parear celular';
   const dockBadge = $('dockPairState');
-  dockBadge.dataset.state = conectado ? 'on' : 'off';
-  const aparelhos = Array.isArray(info?.devices) ? info.devices.map(d => d?.device_id).filter(Boolean) : [];
-  dockBadge.textContent = conectado ? (aparelhos[0] || 'conectado') : 'desconectado';
   const dockUri = $('dockPairUri');
-  dockUri.textContent = conectado && info?.lan_url
-    ? `ultron://pair · ${info.lan_url}`
-    : 'ultron://pair · LAN HMAC';
+  const devNome = conn?.device_id || (Array.isArray(info?.devices) ? info.devices.map(d => d?.device_id).filter(Boolean)[0] : '');
+
+  if (conectado) {
+    const age = Number.isFinite(conn?.last_seen_age_s) ? conn.last_seen_age_s : 0;
+    const evt = conn?.last_event === 'ping' ? 'ping' : (conn?.last_event === 'poll' ? 'poll' : 'sinal');
+    btn.dataset.state = 'on';
+    btn.textContent = `mobile conectado · há ${age}s`;
+    btn.title = `Celular ${devNome || 'pareado'} ativo (último ${evt} há ${age}s)`;
+    dockBadge.dataset.state = 'on';
+    dockBadge.textContent = `conectado · há ${age}s`;
+  } else if (configured) {
+    btn.dataset.state = 'waiting';
+    btn.textContent = 'aguardando celular';
+    btn.title = 'Pareamento salvo; aguardando conexão do U.L.T.R.O.N. Mobile na rede LAN ou Tailscale';
+    dockBadge.dataset.state = 'waiting';
+    dockBadge.textContent = 'aguardando conexão';
+  } else {
+    btn.dataset.state = 'off';
+    btn.textContent = 'parear celular';
+    btn.title = 'Conectar o aplicativo ULTRON do celular via QR Code';
+    dockBadge.dataset.state = 'off';
+    dockBadge.textContent = 'desconectado';
+  }
+  const urlPref = info?.preferred_url || info?.lan_url;
+  if (urlPref) {
+    dockUri.textContent = configured ? `ultron://pair · ${urlPref}` : 'ultron://pair · LAN/Tailscale HMAC';
+  } else if (!configured) {
+    dockUri.textContent = 'ultron://pair · LAN/Tailscale HMAC';
+  }
 }
+
+function selecionarModoQr(modo) {
+  const dados = mobilePairDadosAtual;
+  if (!dados) return;
+  const variants = dados.qr_variants && typeof dados.qr_variants === 'object' ? dados.qr_variants : {};
+  const escolhido = variants[modo] || variants[dados.preferred_mode] || Object.values(variants)[0] || null;
+  mobilePairModoAtivo = escolhido?.mode || 'lan';
+
+  const temLan = Boolean(variants.lan);
+  const temTs = Boolean(variants.tailscale);
+  $('mobilePairModeRow').hidden = !(temLan && temTs);
+  $('mobilePairModeLan').hidden = !temLan;
+  $('mobilePairModeTailscale').hidden = !temTs;
+  $('mobilePairModeLan').setAttribute('aria-pressed', String(mobilePairModoAtivo === 'lan'));
+  $('mobilePairModeTailscale').setAttribute('aria-pressed', String(mobilePairModoAtivo === 'tailscale'));
+
+  const uri = escolhido?.pairing_uri || dados.pairing_uri || '';
+  const qr = escolhido?.qr_data_uri || dados.qr_data_uri || '';
+  const url = escolhido?.url || dados.lan_url || '--';
+  mobilePairLinkAtual = uri;
+  if (qr) $('mobilePairQrImg').src = qr;
+  $('mobilePairQrBox').hidden = !qr;
+  $('mobilePairCopyLink').hidden = !uri;
+  $('mobilePairManual').hidden = !uri;
+  $('mobilePairManualUrl').textContent = url;
+  $('mobilePairManualDevice').textContent = dados.device_id || '--';
+  $('mobilePairManualSecret').textContent = dados.shared_secret || '--';
+
+  const conn = dados.connection || null;
+  const srvTxt = dados.mobile_server_running ? `Servidor 0.0.0.0:${dados.port || 8765} ativo (${url})` : `Endereço ${url}`;
+  if (conn?.connected) {
+    const age = Number.isFinite(conn.last_seen_age_s) ? conn.last_seen_age_s : 0;
+    $('mobilePairStatus').textContent = `Mobile conectado (${conn.device_id || dados.device_id}) · último ${conn.last_event || 'sinal'} há ${age}s`;
+  } else {
+    $('mobilePairStatus').textContent = `${srvTxt} · Aguardando leitura ou conexão do celular.`;
+  }
+}
+
+function atualizarPainelFirewall(fw) {
+  const box = $('mobilePairFirewall');
+  const txt = $('mobilePairFirewallText');
+  const btn = $('mobilePairCopyFirewall');
+  if (!fw || fw.supported === false) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  mobilePairFirewallCmd = String(fw.command || '');
+  if (fw.configured) {
+    box.dataset.ok = 'true';
+    txt.textContent = `Firewall liberado (porta TCP ${fw.port || 8765})`;
+    btn.hidden = true;
+  } else {
+    box.dataset.ok = 'false';
+    txt.textContent = `Se o celular não conectar, libere a porta TCP ${fw.port || 8765} no Firewall do Windows (PowerShell Admin).`;
+    btn.hidden = !mobilePairFirewallCmd;
+  }
+}
+
+function exibirDadosQrPareamento(dados) {
+  mobilePairDadosAtual = dados;
+  $('mobilePairRevoke').hidden = false;
+  $('mobilePairGenerate').textContent = 'gerar novo segredo';
+  atualizarPainelFirewall(dados.firewall);
+  selecionarModoQr(dados.preferred_mode || 'lan');
+  atualizarBotaoParear({ configured: true, ...dados });
+}
+
 function fecharModalPareamento() {
   limparQrPareamento();
   $('mobilePairBackdrop').hidden = true;
 }
-async function gerarQrPareamento() {
+
+async function rotacionarQrPareamento({ confirmar = false } = {}) {
+  if (confirmar && mobilePairDadosAtual?.device_id) {
+    const ok = window.confirm(
+      'Gerar um novo segredo vai desconectar o celular pareado atualmente até você escanear o novo QR Code.\n\nDeseja rotacionar o segredo agora?',
+    );
+    if (!ok) return;
+  }
   $('mobilePairGenerate').disabled = true;
-  $('mobilePairStatus').textContent = 'Gerando QR Code seguro na rede local…';
+  $('mobilePairStatus').textContent = 'Gerando novo segredo HMAC seguro…';
   try {
     const dados = await transport.mobilePairingRotate(null, false);
     if (!dados || !dados.pairing_uri || !dados.qr_data_uri) {
-      $('mobilePairStatus').textContent = 'Não foi possível gerar o QR Code agora.';
+      $('mobilePairStatus').textContent = dados?.message || 'Não foi possível gerar o QR Code agora.';
       return;
     }
-    mobilePairLinkAtual = dados.pairing_uri;
-    $('mobilePairQrImg').src = dados.qr_data_uri;
-    $('mobilePairQrBox').hidden = false;
-    $('mobilePairCopyLink').hidden = false;
-    $('mobilePairRevoke').hidden = false;
-    $('mobilePairManual').hidden = false;
-    $('mobilePairManualUrl').textContent = dados.lan_url || '--';
-    $('mobilePairManualDevice').textContent = dados.device_id || '--';
-    $('mobilePairManualSecret').textContent = dados.shared_secret || '--';
-    $('mobilePairGenerate').textContent = 'gerar novo QR Code';
-    $('mobilePairStatus').textContent = dados.mobile_server_running
-      ? `Pronto para conectar (${dados.lan_url})`
-      : `QR Code pronto (${dados.lan_url})`;
-    atualizarBotaoParear({ configured: true });
-  } catch {
-    $('mobilePairStatus').textContent = 'Erro ao gerar pareamento. Verifique se o núcleo local está ativo.';
+    exibirDadosQrPareamento(dados);
+    toast('Novo segredo Mobile gerado.');
+  } catch (err) {
+    $('mobilePairStatus').textContent = err?.message || 'Erro ao gerar pareamento. Verifique sua rede Wi-Fi/Ethernet ou Tailscale.';
   } finally {
     $('mobilePairGenerate').disabled = false;
   }
 }
+
 async function abrirModalPareamento() {
   if (gavetaAberta) fecharGaveta();
   limparQrPareamento();
   $('mobilePairBackdrop').hidden = false;
-  $('mobilePairStatus').textContent = 'Verificando conexão local…';
+  $('mobilePairStatus').textContent = 'Carregando pareamento persistido e interfaces de rede…';
   try {
-    const info = await transport.mobilePairingStatus();
-    atualizarBotaoParear(info);
-    if (info && info.configured) {
-      const lista = (info.devices || []).map(d => d.device_id).filter(Boolean).join(', ');
-      $('mobilePairRevoke').hidden = false;
-      $('mobilePairGenerate').textContent = 'gerar novo QR Code';
-      $('mobilePairStatus').textContent = lista
-        ? `Celular conectado: ${lista} (${info.lan_url || ''})`
-        : 'Celular conectado na rede local.';
+    const dados = await transport.mobilePairingQr();
+    if (!dados || dados.error) {
+      $('mobilePairStatus').textContent = dados?.message || 'Conecte o PC a uma rede Wi-Fi/Ethernet ou Tailscale para parear.';
       return;
     }
-  } catch {
-    /* segue para geração imediata no primeiro uso */
+    if (!dados.pairing_uri || !dados.qr_data_uri) {
+      $('mobilePairStatus').textContent = 'Nenhum IP alcançável (LAN ou Tailscale) encontrado.';
+      return;
+    }
+    exibirDadosQrPareamento(dados);
+  } catch (err) {
+    $('mobilePairStatus').textContent = err?.message || 'Erro ao abrir pareamento. Verifique se o núcleo local está ativo.';
   }
-  $('mobilePairRevoke').hidden = true;
-  $('mobilePairGenerate').textContent = 'gerar QR Code';
-  await gerarQrPareamento();
 }
 $('pairPhoneButton').onclick = abrirModalPareamento;
 $('dockPairOpen').onclick = abrirModalPareamento;
 $('mobilePairClose').onclick = fecharModalPareamento;
-$('mobilePairGenerate').onclick = gerarQrPareamento;
+$('mobilePairModeLan').onclick = () => selecionarModoQr('lan');
+$('mobilePairModeTailscale').onclick = () => selecionarModoQr('tailscale');
+$('mobilePairGenerate').onclick = () => rotacionarQrPareamento({ confirmar: true });
 $('mobilePairCopyLink').onclick = async () => {
   if (!mobilePairLinkAtual) return;
   try {
     await navigator.clipboard.writeText(mobilePairLinkAtual);
-    toast('Link de pareamento copiado.');
+    toast('Link ultron://pair copiado.');
   } catch {
     toast('Não consegui copiar automaticamente. Abra os dados manuais.');
+  }
+};
+$('mobilePairCopyFirewall').onclick = async () => {
+  if (!mobilePairFirewallCmd) return;
+  try {
+    await navigator.clipboard.writeText(mobilePairFirewallCmd);
+    toast('Comando do Firewall copiado para o PowerShell.');
+  } catch {
+    toast('Copie a regra no terminal administrativo.');
   }
 };
 $('mobilePairRevoke').onclick = async () => {
@@ -2016,11 +2587,11 @@ $('mobilePairRevoke').onclick = async () => {
     limparQrPareamento();
     $('mobilePairRevoke').hidden = true;
     $('mobilePairGenerate').textContent = 'gerar QR Code';
-    $('mobilePairStatus').textContent = 'Nenhum celular conectado.';
+    $('mobilePairStatus').textContent = 'Pareamento revogado. Nenhum celular conectado.';
     atualizarBotaoParear({ configured: false });
-    toast('Celular desconectado.');
+    toast('Pareamento Mobile revogado.');
   } catch {
-    toast('Não foi possível desconectar agora.');
+    toast('Não foi possível revogar agora.');
   } finally {
     $('mobilePairRevoke').disabled = false;
   }
@@ -2142,13 +2713,13 @@ if (orbTeleportSelect && orbTeleportSelect.isConnected) {
   };
 }
 $('emergencyStopButton').onclick = async () => {
-  if (!window.confirm('Acionar a parada de emergência do ULTRON?')) return;
+  if (!window.confirm(`Acionar a parada de emergência de ${activeProfileConfig().displayName}?`)) return;
   pararTudo();
 };
 $('voiceModeSelect').onchange = salvarModoVoz;
 $('bargeInToggle').onclick = alternarBargeIn;
 $('quitAppButton').onclick = async () => {
-  if (!window.confirm('Encerrar completamente o ULTRON e liberar o microfone?')) return;
+  if (!window.confirm(`Encerrar completamente ${activeProfileConfig().displayName} e liberar o microfone?`)) return;
   await window.ultron?.quitApp?.();
 };
 
@@ -2158,13 +2729,41 @@ async function pararTudo() {
   catch (error) { toast(`A parada de emergência falhou: ${error.message}`); }
 }
 
-/* atalhos: Ctrl+1 bate-papo · Ctrl+2 diário · Ctrl+, ajustes · Ctrl+K comando · Esc · Esc Esc para tudo */
+/* atalhos: Ctrl+1 bate-papo · Ctrl+2 diário · Ctrl+, ajustes · Ctrl+K comando · Ctrl+M modo foco · Ctrl+Tab abas · Esc · Esc Esc para tudo */
 let ultimoEsc = 0;
 function atalhos(event) {
+  if (fusionActive) return;
   if (event.ctrlKey && event.key === ',') { event.preventDefault(); event.stopPropagation(); drawer(!gavetaAberta); return; }
   if (event.ctrlKey && (event.key === '1' || event.key === '!')) { event.preventDefault(); event.stopPropagation(); alternarRail('chat'); return; }
   if (event.ctrlKey && (event.key === '2' || event.key === '@')) { event.preventDefault(); event.stopPropagation(); alternarRail('sys'); return; }
   if (event.ctrlKey && event.key.toLowerCase() === 'k') { event.preventDefault(); $('commandInput').focus(); return; }
+  if (event.ctrlKey && event.key.toLowerCase() === 'm') { event.preventDefault(); event.stopPropagation(); palcoAdaptativo?.toggleLayoutMode(); return; }
+  if (event.ctrlKey && event.key === 'Tab' && palcoAdaptativo?.hasTabs()) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.shiftKey) palcoAdaptativo.prevTab();
+    else palcoAdaptativo.nextTab();
+    return;
+  }
+  const alvoTecla = event.target;
+  const digitando = Boolean(
+    alvoTecla
+    && ((typeof alvoTecla.tagName === 'string' && /^(INPUT|TEXTAREA|SELECT)$/.test(alvoTecla.tagName))
+      || alvoTecla.isContentEditable),
+  );
+  if (!digitando && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    const seqRes = konamiDetector.feed(event.key);
+    if (seqRes.completed) {
+      event.preventDefault();
+      event.stopPropagation();
+      iniciarCinematicaVisao({ replay: false });
+      return;
+    }
+    if (seqRes.matched) {
+      palcoAdaptativo?.pulseGridAudio?.(0.25, 120);
+      synthAudio.playTactileTick();
+    }
+  }
   if (event.key === 'Escape') {
     const agora = Date.now();
     if (agora - ultimoEsc < 1200) {
@@ -2180,13 +2779,68 @@ function atalhos(event) {
       /^(INPUT|TEXTAREA|SELECT)$/.test(alvo.tagName));
     if (!$('mobilePairBackdrop').hidden) { event.preventDefault(); event.stopPropagation(); fecharModalPareamento(); return; }
     if (!$('drawer').hidden) { event.preventDefault(); event.stopPropagation(); fecharGaveta(); return; }
-    if (state.palco && !digitando) { event.preventDefault(); event.stopPropagation(); fecharPalco(); }
+    if ((state.palco || palcoAdaptativo?.hasTabs()) && !digitando) { event.preventDefault(); event.stopPropagation(); fecharPalco(); }
   }
 }
 /* captura: funciona mesmo quando o foco está num select/botão dentro da barra */
 window.addEventListener('keydown', atalhos, { capture: true });
 
 /* ── ciclo de vida ───────────────────────────────────────────────────────── */
+palcoAdaptativo = criarPalcoAdaptativo({
+  $,
+  toast,
+  playSfx: (eventName, opts) => sfxPlayer.play(eventName, opts),
+  onDiscreetModeChange: on => {
+    sfxPlayer.setDiscreetMode(on);
+    publishHudSnapshot();
+  },
+  subscribeTelemetry: opts => transport.telemetrySubscribe('subscribe', opts),
+  unsubscribeTelemetry: opts => transport.telemetrySubscribe('unsubscribe', opts),
+  sendCommand: text => send(text),
+  openExternal: url => window.ultron?.abrirExterno?.(url),
+  onSelectTheme: tema => sincronizarTemaEPerfil(tema),
+  onReplaySynthesis: () => iniciarCinematicaVisao({ replay: true }),
+  onOpenFullSettings: () => drawer(!gavetaAberta),
+  onShowBackendCard: dados => renderPalcoBackend(dados),
+  onHideStage: () => ocultarPalcoVisual(),
+  onBackendClear: () => {
+    if (state.palco?.id) state.palcoIgnorado = state.palco.id;
+    ocultarPalcoVisual();
+    transport.palcoFechar().catch(() => {});
+  },
+  loadGraphData: async () => {
+    const [fatosR, skillsR, tarefasR] = await Promise.allSettled([
+      window.ultron?.fatosListar?.(''),
+      window.ultron?.skillsListar?.(),
+      window.ultron?.tarefasListar?.(),
+    ]);
+    let quickNotes = [];
+    try {
+      const raw = localStorage.getItem('ultron-quick-notes');
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) quickNotes = parsed;
+    } catch {}
+    return {
+      fatos: fatosR.status === 'fulfilled' ? (fatosR.value?.itens || fatosR.value || []) : [],
+      skills: skillsR.status === 'fulfilled' ? (skillsR.value?.ativas || skillsR.value || []) : [],
+      tasks: tarefasR.status === 'fulfilled' ? (tarefasR.value?.tarefas || tarefasR.value || []) : [],
+      notes: quickNotes,
+    };
+  },
+  loadAgenda: async () => {
+    const [agR, lemR] = await Promise.allSettled([
+      window.ultron?.agendaListar?.(),
+      window.ultron?.lembretesListar?.(),
+    ]);
+    return {
+      eventos: agR.status === 'fulfilled' ? (agR.value?.itens || agR.value || []) : [],
+      lembretes: lemR.status === 'fulfilled' ? (lemR.value?.itens || lemR.value || []) : [],
+    };
+  },
+});
+palcoAdaptativo.setSynthesisState?.(synthesisState);
+palcoAdaptativo.setTheme(document.documentElement.dataset.theme || 'ultron');
+aplicarVisibilidadeSintese();
 restaurarRails();
 updateClock();
 const clockTimer = setInterval(updateClock, 1000);
@@ -2194,12 +2848,18 @@ let conversaTimer = 0;
 let statusFallbackTimer = 0;
 window.addEventListener('resize', () => { if (gavetaAberta) posicionarBarra(); });
 document.addEventListener('visibilitychange', () => orbLoop(!document.hidden));
+const warmupSfx = () => { sfxPlayer.warmup(); };
+window.addEventListener('pointerdown', warmupSfx, { once: true, passive: true });
+window.addEventListener('keydown', warmupSfx, { once: true, passive: true });
+
 window.addEventListener('beforeunload', () => {
   clearInterval(clockTimer);
   clearInterval(conversaTimer);
   clearInterval(statusFallbackTimer);
   clearInterval(updateUi.timer);
   updateUi.timer = null;
+  sfxPlayer.destroy();
+  palcoAdaptativo?.destruir();
   (orb.destruir || orb.parar).call(orb);
   campo.parar();
   bootScreen.destruir();
@@ -2216,6 +2876,19 @@ window.addEventListener('beforeunload', () => {
     await transport.connect();
     connection(true);
     transport.mobilePairingStatus().then(atualizarBotaoParear).catch(() => {});
+    if (transport.synthesisInfo) {
+      transport.synthesisInfo().then(remote => {
+        if (!remote) return;
+        const merged = mergeUnlocksOr(synthesisState, remote).state;
+        saveStoredSynthesis(merged);
+        if ((synthesisState.unlocks.jarvis && !remote.unlocks?.jarvis) || (synthesisState.unlocks.visao && !remote.unlocks?.visao)) {
+          transport.synthesisUpdate?.({ sync: merged }).catch(() => {});
+        }
+        aplicarVisibilidadeSintese();
+        const temaSync = TEMA_POR_PERFIL[merged.activeProfile] || 'ultron';
+        applyTheme(temaSync);
+      }).catch(() => {});
+    }
     carregarPersonalidade();
     carregarHistorico();
   } catch (est) {

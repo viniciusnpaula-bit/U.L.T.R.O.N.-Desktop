@@ -102,18 +102,21 @@ def energia(pcm: bytes) -> float:
 
 
 def montar_prompt() -> str:
-    """Vocabulário do ULTRON para o Whisper acertar nomes e comandos.
+    """Vocabulário do núcleo ativo para o Whisper acertar nomes e comandos.
 
     O limite da API é 224 tokens; 900 caracteres em português ficam abaixo disso.
     """
-    partes = ["Ei, ULTRON."]
+    partes: list[str] = []
     try:
         import fala
+        pid = fala.perfil_despertar_ativo()
+        canonico = fala._DESPERTARES.get(pid, {}).get("canonico") or f"Ei, {fala.nome_despertar(pid)}"
+        partes.append(f"{canonico}.")
         partes.append("Comandos: " + ", ".join(fala.COMANDOS_CONHECIDOS) + ".")
         apps = sorted({str(v) for v in fala.APPS.values() if str(v).strip()})
         partes.append("Aplicativos: " + ", ".join(apps) + ".")
     except Exception:
-        pass
+        partes.append("Ei, assistente.")
     try:
         import correcoes_voz
         nomes = sorted({str(v).strip() for v in correcoes_voz.carregar().values()

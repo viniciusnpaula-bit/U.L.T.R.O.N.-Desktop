@@ -1,6 +1,7 @@
-"""Servidor HTTP LAN autenticado por HMAC-SHA256 para integração com U.L.T.R.O.N. Mobile."""
+"""Servidor HTTP LAN + WebSocket RPC (bridge_protocol.json) autenticado por HMAC-SHA256 para U.L.T.R.O.N. Mobile."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -8,24 +9,182 @@ import json
 import math
 import re
 import secrets
+import socket
+import struct
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+import psutil
 
 import config
 import desktop_api
 import mobile_bridge
 import mobile_pairing
+import obsidian
+import personalidade
 import seguranca
-from mobile_bridge import MobileReverseBridge
+import unlocks_state
+from mobile_bridge import MobileBridgeError, MobileReverseBridge
 from mobile_commands import CommandError, MobileCommandDispatcher
 
 _MAX_BODY = 64 * 1024
+_MAX_WS_FRAME_BYTES = 1024 * 1024
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 NONCE_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _KS_SIG_RE = re.compile(r"^sha256=([0-9a-fA-F]{64})$", re.IGNORECASE)
+_PROMPT_BOUNDARY_KEYS = frozenset({
+    "system_prompt", "systemprompt", "prompts", "tool_registry",
+    "toolregistry", "tools_schema", "llm_messages", "inference_pipeline",
+})
+
+
+def canonical_payload_json(payload: dict) -> str:
+    """JSON compacto canônico (chaves ordenadas) usado na assinatura bridge_protocol.json."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def verify_ws_envelope_signature(
+    shared_secret: str,
+    timestamp: str,
+    nonce: str,
+    payload: dict,
+    signature: str,
+) -> bool:
+    """Valida assinatura `sha256=<hex>` sobre `${timestamp}.${nonce}.${canonicalPayloadJson}`."""
+    match = _KS_SIG_RE.fullmatch(str(signature or "").strip())
+    if not match:
+        return False
+    provided = match.group(1).lower()
+    canonical = canonical_payload_json(payload)
+    expected_canonical = compute_command_signature(shared_secret, timestamp, nonce, canonical)
+    if hmac.compare_digest(provided, expected_canonical):
+        return True
+    compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    expected_compact = compute_command_signature(shared_secret, timestamp, nonce, compact)
+    return hmac.compare_digest(provided, expected_compact)
+
+
+def build_ws_envelope(
+    shared_secret: str,
+    device_id: str,
+    method: str,
+    payload: dict,
+    *,
+    msg_type: str = "request",
+    msg_id: str | None = None,
+    ok: bool | None = None,
+    error: dict | None = None,
+    now_fn=None,
+) -> dict:
+    """Constrói envelope `ultron-bridge/2.0` assinado com HMAC-SHA256."""
+    agora = now_fn() if now_fn is not None else time.time()
+    ts_str = str(int(agora * 1000))
+    nonce = secrets.token_hex(16)
+    body_payload = payload if isinstance(payload, dict) else {}
+    sig = compute_command_signature(shared_secret, ts_str, nonce, canonical_payload_json(body_payload))
+    env: dict = {
+        "protocol": mobile_bridge.BRIDGE_PROTOCOL,
+        "type": msg_type,
+        "id": msg_id or uuid.uuid4().hex[:24],
+        "method": method,
+        "device_id": device_id,
+        "timestamp": ts_str,
+        "nonce": nonce,
+        "signature": f"sha256={sig}",
+        "payload": body_payload,
+    }
+    if ok is not None:
+        env["ok"] = bool(ok)
+    if error is not None:
+        env["error"] = error
+    return env
+
+
+def _ws_recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("ws_eof")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_read_frame(sock: socket.socket, max_bytes: int = _MAX_WS_FRAME_BYTES) -> tuple[bool, int, bytes]:
+    hdr = _ws_recv_exact(sock, 2)
+    b1, b2 = hdr[0], hdr[1]
+    fin = bool(b1 & 0x80)
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", _ws_recv_exact(sock, 2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", _ws_recv_exact(sock, 8))
+    if length > max_bytes:
+        raise ValueError("ws_payload_too_large")
+    mask_key = _ws_recv_exact(sock, 4) if masked else b""
+    data = _ws_recv_exact(sock, length) if length else b""
+    if masked and data:
+        data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+    return fin, opcode, data
+
+
+def _ws_write_frame(sock: socket.socket, opcode: int, payload: bytes = b"") -> None:
+    n = len(payload)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    sock.sendall(bytes(header) + payload)
+
+
+def _collect_telemetry_sample(subscription_id: str, now_ms: int) -> dict:
+    mem = psutil.virtual_memory()
+    try:
+        cpu = round(float(psutil.cpu_percent(interval=0.0)), 1)
+    except Exception:
+        cpu = None
+    try:
+        bat = psutil.sensors_battery()
+    except Exception:
+        bat = None
+    bat_level = int(max(0, min(100, round(float(bat.percent))))) if bat is not None else 100
+    is_charging = bool(bat.power_plugged) if bat is not None else True
+    try:
+        uptime_ms = max(0, int((time.time() - psutil.boot_time()) * 1000))
+    except Exception:
+        uptime_ms = 0
+    return {
+        "subscriptionId": subscription_id,
+        "sampledAtMs": int(now_ms),
+        "batteryLevel": bat_level,
+        "isCharging": is_charging,
+        "batteryTempC": None,
+        "ramUsedMb": int(mem.used // (1024 * 1024)),
+        "ramTotalMb": int(mem.total // (1024 * 1024)),
+        "ramFreeMb": int(mem.available // (1024 * 1024)),
+        "cpuLoadPct": cpu,
+        "wifiConnected": True,
+        "cellularConnected": False,
+        "networkType": "wifi",
+        "torchOn": False,
+        "volumePercent": 50,
+        "ringerMode": "normal",
+        "activeProfile": personalidade.perfil_ativo_id(),
+        "discreetMode": False,
+        "uptimeMs": uptime_ms,
+    }
 
 
 def compute_command_signature(shared_secret: str, timestamp: str, nonce: str, raw_body: str) -> str:
@@ -62,7 +221,7 @@ def sign_response(
 
 
 def is_private_client_ip(addr: str) -> bool:
-    """Aceita apenas IPs privados RFC1918/ULA ou loopback; rejeita públicos, 0.0.0.0 e link-local."""
+    """Aceita IPs privados RFC1918/ULA, Tailscale (100.64.0.0/10) ou loopback; rejeita públicos, 0.0.0.0 e link-local."""
     limpo = str(addr or "").strip()
     if limpo.startswith("[") and limpo.endswith("]"):
         limpo = limpo[1:-1]
@@ -76,7 +235,7 @@ def is_private_client_ip(addr: str) -> bool:
         ip = ip.ipv4_mapped
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
         return False
-    return bool(ip.is_private or ip.is_loopback)
+    return bool(ip.is_private or ip.is_loopback or mobile_pairing.is_tailscale_ip(str(ip)))
 
 
 def _parse_iso8601_utc(texto: str) -> float | None:
@@ -135,6 +294,18 @@ class _MobileServer(ThreadingHTTPServer):
         super().shutdown()
 
 
+def _validate_bind_host(bind_host: str, allow_non_private: bool) -> str:
+    """Garante que a ponte Mobile nunca exponha bind em IP/domínio público sem proteção."""
+    limpo = str(bind_host or "").strip() or "0.0.0.0"
+    if allow_non_private:
+        return limpo
+    if limpo in {"0.0.0.0", "::", "127.0.0.1", "::1", "localhost"}:
+        return limpo
+    if is_private_client_ip(limpo) or mobile_pairing.is_reachable_mobile_host(limpo):
+        return limpo
+    raise ValueError(f"Bind em endereço público não permitido para a ponte Mobile: {limpo}")
+
+
 def create_mobile_server(
     runtime=None,
     host: str | None = None,
@@ -146,6 +317,8 @@ def create_mobile_server(
     dispatcher: MobileCommandDispatcher | None = None,
     pairing_module=None,
     bridge: MobileReverseBridge | None = None,
+    ws_heartbeat_timeout_s: float = 15.0,
+    ws_telemetry_interval_scale: float = 1.0,
 ):
     """Cria o servidor HTTP LAN autenticado para o U.L.T.R.O.N. Mobile."""
     bind_host = str(config.MOBILE_HOST if host is None else host).strip() or "0.0.0.0"
@@ -154,6 +327,7 @@ def create_mobile_server(
     permitir_externo = bool(
         config.MOBILE_ALLOW_NON_PRIVATE if allow_non_private is None else allow_non_private
     )
+    bind_host = _validate_bind_host(bind_host, permitir_externo)
     relogio = now_fn or time.time
     pairing = pairing_module or mobile_pairing
     active_dispatcher = dispatcher or MobileCommandDispatcher(runtime=runtime)
@@ -162,6 +336,7 @@ def create_mobile_server(
     nonce_store = NonceStore(ttl_s=max(120, skew_s * 2))
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         server_version = f"ULTRONMobileBridge/{desktop_api._obter_versao()}"
         sys_version = ""
 
@@ -419,8 +594,32 @@ def create_mobile_server(
                 self._send(401, {"ok": False, "error": "nonce_replay"}, sign_secret=shared_secret)
                 return
 
+            client_ip = self.client_address[0] if self.client_address else ""
+            local_ip = ""
             try:
-                resultado = active_dispatcher.dispatch(h_device, command, args)
+                sockname = self.connection.getsockname()
+                if sockname:
+                    local_ip = str(sockname[0] or "")
+            except Exception:
+                local_ip = ""
+            cmd_norm = command.strip().upper()
+            active_bridge.record_activity(
+                h_device,
+                kind="ping" if cmd_norm == "PING" else "command",
+                client_ip=client_ip,
+            )
+
+            try:
+                try:
+                    resultado = active_dispatcher.dispatch(
+                        h_device,
+                        command,
+                        args,
+                        client_ip=client_ip,
+                        local_ip=local_ip,
+                    )
+                except TypeError:
+                    resultado = active_dispatcher.dispatch(h_device, command, args)
                 self._send(200, resultado, sign_secret=shared_secret)
             except CommandError as err:
                 self._send(
@@ -464,7 +663,8 @@ def create_mobile_server(
                 self._send(401, {"ok": False, "error": "nonce_replay"}, sign_secret=shared_secret)
                 return
 
-            if active_bridge.record_poll(h_device):
+            client_ip = self.client_address[0] if self.client_address else ""
+            if active_bridge.record_poll(h_device, client_ip=client_ip):
                 seguranca.log_seg(
                     "mobile", "poll", seguranca.BAIXO, seguranca.ALLOW,
                     "connected", usuario=h_device,
@@ -525,6 +725,8 @@ def create_mobile_server(
                 self._send(401, {"ok": False, "error": "nonce_replay"}, sign_secret=shared_secret)
                 return
 
+            client_ip = self.client_address[0] if self.client_address else ""
+            active_bridge.record_activity(h_device, kind="result", client_ip=client_ip)
             accepted, reason = active_bridge.submit_result(h_device, body)
             if not accepted:
                 status = 403 if reason == "device_mismatch" else (409 if reason == "duplicate_result" else 404)
@@ -664,6 +866,455 @@ def create_mobile_server(
             else:
                 self._send(404, {"ok": False, "error": "not_found"})
 
+        def _handle_websocket_bridge(self):
+            upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+            ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+            if upgrade != "websocket" or not ws_key:
+                self._send(400, {"ok": False, "error": "websocket_upgrade_required"})
+                return
+
+            auth = self._authenticate_headers("")
+            if auth is None:
+                return
+            h_device, _h_ts, h_nonce, shared_secret = auth
+            if not nonce_store.check_and_mark(f"ws:hs:{h_device}:{h_nonce}", now=relogio()):
+                seguranca.log_seg(
+                    "mobile", "auth", seguranca.ALTO, seguranca.DENY,
+                    "nonce_replay", usuario=h_device,
+                )
+                self._send(401, {"ok": False, "error": "nonce_replay"}, sign_secret=shared_secret)
+                return
+
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+
+            sock: socket.socket = self.connection
+            self._drenar_corpo()
+            handshake_resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n"
+                "Cache-Control: no-store\r\n\r\n"
+            ).encode("ascii")
+            try:
+                sock.sendall(handshake_resp)
+            except OSError:
+                return
+
+            client_ip = self.client_address[0] if self.client_address else ""
+            local_ip = ""
+            try:
+                sockname = sock.getsockname()
+                if sockname:
+                    local_ip = str(sockname[0] or "")
+            except Exception:
+                local_ip = ""
+
+            send_lock = threading.Lock()
+            ws_closed = threading.Event()
+            hb_timeout_s = max(0.05, float(ws_heartbeat_timeout_s))
+            interval_scale = max(0.01, float(ws_telemetry_interval_scale))
+
+            sub_lock = threading.Lock()
+            sub_cond = threading.Condition(sub_lock)
+            sub_state = {
+                "active": False,
+                "subscriptionId": "",
+                "intervalMs": 1000,
+                "last_heartbeat": float(relogio()),
+            }
+
+            def _send_ws_raw(opcode: int, data: bytes = b"") -> None:
+                if ws_closed.is_set():
+                    raise OSError("ws_closed")
+                with send_lock:
+                    _ws_write_frame(sock, opcode, data)
+
+            def _send_envelope(
+                method: str,
+                payload: dict,
+                *,
+                msg_type: str = "request",
+                msg_id: str | None = None,
+                ok: bool | None = None,
+                error: dict | None = None,
+            ) -> None:
+                env = build_ws_envelope(
+                    shared_secret,
+                    h_device,
+                    method,
+                    payload,
+                    msg_type=msg_type,
+                    msg_id=msg_id,
+                    ok=ok,
+                    error=error,
+                    now_fn=relogio,
+                )
+                raw_txt = json.dumps(env, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                _send_ws_raw(0x1, raw_txt)
+
+            def _close_ws() -> None:
+                if not ws_closed.is_set():
+                    ws_closed.set()
+                    with sub_cond:
+                        sub_state["active"] = False
+                        sub_cond.notify_all()
+                    try:
+                        with send_lock:
+                            _ws_write_frame(sock, 0x8, b"")
+                    except OSError:
+                        pass
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            def _telemetry_loop() -> None:
+                while not ws_closed.is_set():
+                    with sub_cond:
+                        while not sub_state["active"] and not ws_closed.is_set():
+                            sub_cond.wait(timeout=0.5)
+                        if ws_closed.is_set():
+                            return
+                        sub_id = sub_state["subscriptionId"]
+                        interval_s = (max(1000, int(sub_state["intervalMs"])) / 1000.0) * interval_scale
+                        elapsed_hb = float(relogio()) - float(sub_state["last_heartbeat"])
+                        if elapsed_hb > hb_timeout_s:
+                            sub_state["active"] = False
+                            sub_cond.notify_all()
+                            continue
+                    sample = _collect_telemetry_sample(sub_id, int(relogio() * 1000))
+                    try:
+                        _send_envelope("telemetry_sample", sample, msg_type="event")
+                    except OSError:
+                        ws_closed.set()
+                        return
+                    with sub_cond:
+                        if not sub_state["active"] or ws_closed.is_set():
+                            continue
+                        sub_cond.wait(timeout=interval_s)
+
+            telemetry_thread = threading.Thread(
+                target=_telemetry_loop,
+                name=f"ultron-ws-telemetry-{h_device[:12]}",
+                daemon=True,
+            )
+            telemetry_thread.start()
+
+            active_bridge.register_ws_peer(h_device, _send_envelope, _close_ws, client_ip=client_ip)
+            seguranca.log_seg("mobile", "ws_connect", seguranca.BAIXO, seguranca.ALLOW, "connected", usuario=h_device)
+
+            def _send_err(msg_id: str, method: str, code: str, message: str) -> None:
+                _send_envelope(
+                    method or "ping",
+                    {},
+                    msg_type="error",
+                    msg_id=msg_id or uuid.uuid4().hex[:24],
+                    ok=False,
+                    error={"code": code, "message": message},
+                )
+
+            def _dispatch_ws_request(env: dict) -> None:
+                msg_id = str(env.get("id") or "")
+                method = str(env.get("method") or "")
+                payload = env.get("payload")
+                if not isinstance(payload, dict):
+                    _send_err(msg_id, method, "invalid_payload", "Payload deve ser um objeto JSON.")
+                    return
+
+                if method == "ping":
+                    _send_envelope(
+                        "ping",
+                        {"status": "online", "timestampMs": int(relogio() * 1000)},
+                        msg_type="response",
+                        msg_id=msg_id,
+                        ok=True,
+                    )
+                    return
+
+                if method == "unlocks_sync":
+                    state_raw = payload.get("state")
+                    if not isinstance(state_raw, dict):
+                        _send_err(msg_id, method, "invalid_payload", "Campo 'state' inválido.")
+                        return
+                    try:
+                        merged = unlocks_state.merge_unlocks_or(state_raw)
+                    except ValueError as exc:
+                        _send_err(msg_id, method, "invalid_payload", str(exc))
+                        return
+                    if runtime is not None and hasattr(runtime, "_events"):
+                        try:
+                            runtime._events.put({
+                                "type": "synthesis_state",
+                                "state": merged["state"],
+                                "newly_unlocked": merged["newly_unlocked"],
+                            })
+                        except Exception:
+                            pass
+                    _send_envelope(
+                        "unlocks_sync",
+                        {"state": merged["state"], "newly_unlocked": merged["newly_unlocked"]},
+                        msg_type="response",
+                        msg_id=msg_id,
+                        ok=True,
+                    )
+                    return
+
+                if method == "md_delta_sync":
+                    try:
+                        res = obsidian.md_delta_sync(payload)
+                    except obsidian.VaultIsolationError as exc:
+                        _send_err(msg_id, method, "vault_isolation_violation", str(exc))
+                        return
+                    except (ValueError, obsidian.NotaInvalida) as exc:
+                        _send_err(msg_id, method, "invalid_payload", str(exc))
+                        return
+                    _send_envelope("md_delta_sync", res, msg_type="response", msg_id=msg_id, ok=True)
+                    return
+
+                if method == "telemetry_subscribe":
+                    action = str(payload.get("action") or "").strip().lower()
+                    if action not in {"subscribe", "unsubscribe"}:
+                        _send_err(msg_id, method, "invalid_payload", "Ação de telemetria inválida.")
+                        return
+                    sub_id = str(payload.get("subscriptionId") or f"sub-{uuid.uuid4().hex[:12]}")[:64]
+                    raw_int = payload.get("intervalMs", 1000)
+                    try:
+                        interval_ms = max(1000, min(5000, int(raw_int)))
+                    except (TypeError, ValueError):
+                        _send_err(msg_id, method, "invalid_payload", "intervalMs inválido.")
+                        return
+                    with sub_cond:
+                        sub_state["last_heartbeat"] = float(relogio())
+                        if action == "subscribe":
+                            sub_state["active"] = True
+                            sub_state["subscriptionId"] = sub_id
+                            sub_state["intervalMs"] = interval_ms
+                        else:
+                            sub_state["active"] = False
+                        sub_cond.notify_all()
+                    _send_envelope(
+                        "telemetry_subscribe",
+                        {
+                            "subscribed": action == "subscribe",
+                            "subscriptionId": sub_id,
+                            "intervalMs": interval_ms,
+                        },
+                        msg_type="response",
+                        msg_id=msg_id,
+                        ok=True,
+                    )
+                    return
+
+                if method == "telemetry_sample":
+                    try:
+                        active_bridge.record_telemetry_sample(h_device, payload)
+                    except ValueError as exc:
+                        _send_err(msg_id, method, "invalid_payload", str(exc))
+                        return
+                    if runtime is not None and hasattr(runtime, "_events"):
+                        try:
+                            runtime._events.put({
+                                "type": "mobile_telemetry",
+                                "device_id": h_device,
+                                "sample": payload,
+                            })
+                        except Exception:
+                            pass
+                    return
+
+                if method == "desktop_remote_action":
+                    cmd_id = payload.get("command_id")
+                    cmd_name = payload.get("command")
+                    cmd_args = payload.get("args", {})
+                    if not isinstance(cmd_id, str) or len(cmd_id.strip()) < 4 or not isinstance(cmd_name, str) or len(cmd_name.strip()) < 2 or not isinstance(cmd_args, dict):
+                        _send_err(msg_id, method, "invalid_payload", "Campos command_id/command/args inválidos.")
+                        return
+                    lower_keys = {str(k).lower() for k in cmd_args}
+                    if lower_keys & _PROMPT_BOUNDARY_KEYS or str(cmd_name).strip().lower() in _PROMPT_BOUNDARY_KEYS:
+                        _send_err(msg_id, method, "command_not_allowlisted", "Compartilhamento cognitivo entre dispositivos é proibido.")
+                        return
+                    try:
+                        try:
+                            res = active_dispatcher.dispatch(
+                                h_device,
+                                cmd_name,
+                                cmd_args,
+                                client_ip=client_ip,
+                                local_ip=local_ip,
+                            )
+                        except TypeError:
+                            res = active_dispatcher.dispatch(h_device, cmd_name, cmd_args)
+                        _send_envelope(
+                            "desktop_remote_action",
+                            {
+                                "command_id": cmd_id.strip(),
+                                "command": cmd_name.strip().upper(),
+                                "ok": bool(res.get("ok", True)),
+                                "status": "executed" if res.get("ok", True) else "failed",
+                                "message": str(res.get("message") or "ok"),
+                                "data": res.get("data") if isinstance(res.get("data"), dict) else res,
+                            },
+                            msg_type="response",
+                            msg_id=msg_id,
+                            ok=True,
+                        )
+                    except CommandError as err:
+                        err_code = "command_not_allowlisted" if err.error_code == "command_not_allowed" else err.error_code
+                        _send_envelope(
+                            "desktop_remote_action",
+                            {
+                                "command_id": cmd_id.strip(),
+                                "command": cmd_name.strip().upper(),
+                                "ok": False,
+                                "status": "denied" if err.status_code == 403 else "failed",
+                                "message": err.message,
+                                "data": {"error": err_code},
+                            },
+                            msg_type="response",
+                            msg_id=msg_id,
+                            ok=False,
+                            error={"code": err_code, "message": err.message},
+                        )
+                    return
+
+                if method == "mobile_island_push":
+                    try:
+                        limpo = mobile_bridge.validate_island_push_payload(payload)
+                    except MobileBridgeError as exc:
+                        _send_err(msg_id, method, exc.error_code, exc.message)
+                        return
+                    except ValueError as exc:
+                        _send_err(msg_id, method, "invalid_payload", str(exc))
+                        return
+                    if runtime is not None and hasattr(runtime, "_events"):
+                        try:
+                            runtime._events.put({"type": "mobile_island_push", "device_id": h_device, **limpo})
+                        except Exception:
+                            pass
+                    _send_envelope(
+                        "mobile_island_push",
+                        {"delivered": True, "suppressedByDiscreetMode": False},
+                        msg_type="response",
+                        msg_id=msg_id,
+                        ok=True,
+                    )
+                    return
+
+                _send_err(msg_id, method, "command_not_allowlisted", f"Método desconhecido: {method}")
+
+            try:
+                sock.settimeout(0.5)
+                fragments: list[bytes] = []
+                while not ws_closed.is_set():
+                    with sub_cond:
+                        if sub_state["active"] and (float(relogio()) - float(sub_state["last_heartbeat"])) > hb_timeout_s:
+                            sub_state["active"] = False
+                            sub_cond.notify_all()
+                    try:
+                        fin, opcode, data = _ws_read_frame(sock)
+                    except socket.timeout:
+                        continue
+                    except (EOFError, OSError):
+                        break
+                    except ValueError:
+                        _send_err("", "ping", "invalid_payload", "Frame WebSocket excede o limite permitido.")
+                        break
+
+                    with sub_cond:
+                        sub_state["last_heartbeat"] = float(relogio())
+
+                    if opcode == 0x8:  # Close
+                        try:
+                            with send_lock:
+                                _ws_write_frame(sock, 0x8, b"")
+                        except OSError:
+                            pass
+                        break
+                    if opcode == 0x9:  # Ping -> Pong
+                        try:
+                            _send_ws_raw(0xA, data)
+                        except OSError:
+                            break
+                        continue
+                    if opcode == 0xA:  # Pong
+                        active_bridge.record_activity(h_device, kind="ws_pong", client_ip=client_ip)
+                        continue
+                    if opcode in (0x1, 0x0):
+                        fragments.append(data)
+                        if not fin:
+                            continue
+                        raw_msg = b"".join(fragments).decode("utf-8", errors="replace")
+                        fragments.clear()
+                    else:
+                        continue
+
+                    try:
+                        env = json.loads(raw_msg)
+                    except ValueError:
+                        _send_err("", "ping", "invalid_payload", "JSON inválido no frame WebSocket.")
+                        continue
+                    if not isinstance(env, dict):
+                        _send_err("", "ping", "invalid_payload", "Envelope deve ser um objeto JSON.")
+                        continue
+
+                    msg_id = str(env.get("id") or "")
+                    method = str(env.get("method") or "")
+                    if env.get("protocol") != mobile_bridge.BRIDGE_PROTOCOL:
+                        _send_err(msg_id, method, "invalid_payload", "Protocolo inválido.")
+                        continue
+                    if env.get("type") not in {"request", "response", "event", "error"}:
+                        _send_err(msg_id, method, "invalid_payload", "Tipo de envelope inválido.")
+                        continue
+                    if not (8 <= len(msg_id) <= 64):
+                        _send_err(msg_id, method, "invalid_payload", "Campo 'id' inválido.")
+                        continue
+                    if method not in mobile_bridge.ALLOWED_WS_METHODS:
+                        _send_err(msg_id, method, "command_not_allowlisted", "Método RPC não permitido.")
+                        continue
+                    if env.get("device_id") != h_device:
+                        _send_err(msg_id, method, "device_mismatch", "device_id divergente do handshake.")
+                        continue
+                    env_ts = str(env.get("timestamp") or "")
+                    if not (env_ts.isascii() and env_ts.isdigit() and 10 <= len(env_ts) <= 16):
+                        _send_err(msg_id, method, "timestamp_expired", "Timestamp inválido.")
+                        continue
+                    if abs(int(relogio() * 1000) - int(env_ts)) > skew_s * 1000:
+                        _send_err(msg_id, method, "timestamp_expired", "Timestamp expirado.")
+                        continue
+                    env_nonce = str(env.get("nonce") or "")
+                    if not NONCE_RE.fullmatch(env_nonce):
+                        _send_err(msg_id, method, "invalid_nonce", "Nonce inválido.")
+                        continue
+                    env_payload = env.get("payload")
+                    if not isinstance(env_payload, dict):
+                        _send_err(msg_id, method, "invalid_payload", "Payload deve ser objeto.")
+                        continue
+                    if not verify_ws_envelope_signature(
+                        shared_secret, env_ts, env_nonce, env_payload, str(env.get("signature") or "")
+                    ):
+                        _send_err(msg_id, method, "invalid_signature", "Assinatura HMAC inválida.")
+                        continue
+                    if not nonce_store.check_and_mark(f"ws:msg:{h_device}:{env_nonce}", now=relogio()):
+                        _send_err(msg_id, method, "nonce_replay", "Replay de nonce detectado.")
+                        continue
+
+                    active_bridge.record_activity(h_device, kind=f"ws:{method}", client_ip=client_ip)
+
+                    if env.get("type") in {"response", "error"}:
+                        active_bridge.handle_ws_response(h_device, env)
+                        continue
+                    _dispatch_ws_request(env)
+            finally:
+                ws_closed.set()
+                with sub_cond:
+                    sub_state["active"] = False
+                    sub_cond.notify_all()
+                active_bridge.unregister_ws_peer(h_device, send_fn=_send_envelope)
+                telemetry_thread.join(timeout=1.0)
+
         def do_GET(self):
             if not self._check_client_ip():
                 return
@@ -671,7 +1322,9 @@ def create_mobile_server(
             if parsed.fragment:
                 self._send(400, {"ok": False, "error": "fragment_not_supported"})
                 return
-            if parsed.path == "/api/mobile/poll":
+            if parsed.path == "/ws/mobile/bridge":
+                self._handle_websocket_bridge()
+            elif parsed.path == "/api/mobile/poll":
                 self._handle_poll(parsed.query)
             elif parsed.path in {"/api/mobile/command", "/api/mobile/result", "/killswitch"}:
                 self._method_not_allowed()
@@ -690,5 +1343,5 @@ def create_mobile_server(
     server = _MobileServer((bind_host, bind_port), Handler)
     server.mobile_bridge = active_bridge
     actual_host, actual_port = server.server_address[:2]
-    display_host = mobile_pairing.descobrir_ip_lan() if actual_host in ("0.0.0.0", "::") else actual_host
+    display_host = (mobile_pairing.descobrir_ip_lan() or actual_host) if actual_host in ("0.0.0.0", "::") else actual_host
     return server, f"http://{display_host}:{actual_port}"

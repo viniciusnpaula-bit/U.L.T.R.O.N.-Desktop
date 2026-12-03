@@ -149,3 +149,54 @@ class MobilePairingTests(unittest.TestCase):
                     img[(r + quiet) * scale:(r + quiet + 1) * scale, (c + quiet) * scale:(c + quiet + 1) * scale] = 0
         decoded, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
         self.assertEqual(decoded, uri)
+
+    def test_ignora_interfaces_virtuais_suporta_tailscale_e_persiste_sem_rotacionar(self):
+        import socket
+        import types
+        import psutil
+        from urllib.parse import parse_qs, urlsplit
+
+        addrs = {
+            "vEthernet (WSL)": [types.SimpleNamespace(family=socket.AF_INET, address="172.24.16.1")],
+            "DockerNAT": [types.SimpleNamespace(family=socket.AF_INET, address="172.17.0.1")],
+            "VMware Network Adapter VMnet8": [types.SimpleNamespace(family=socket.AF_INET, address="192.168.180.1")],
+            "Loopback Pseudo-Interface 1": [types.SimpleNamespace(family=socket.AF_INET, address="127.0.0.1")],
+            "Conexão de Rede Bluetooth": [types.SimpleNamespace(family=socket.AF_INET, address="169.254.10.5")],
+            "Wi-Fi": [types.SimpleNamespace(family=socket.AF_INET, address="192.168.1.55")],
+            "Tailscale": [types.SimpleNamespace(family=socket.AF_INET, address="100.88.12.34")],
+        }
+        stats = {k: types.SimpleNamespace(isup=True) for k in addrs}
+
+        with patch.object(psutil, "net_if_addrs", return_value=addrs), \
+             patch.object(psutil, "net_if_stats", return_value=stats), \
+             patch.object(mobile_pairing, "_ip_rota_padrao", return_value="192.168.1.55"):
+            end = mobile_pairing.listar_enderecos_alcancaveis(port=8765)
+            self.assertEqual(end["lan_ip"], "192.168.1.55")
+            self.assertEqual(end["tailscale_ip"], "100.88.12.34")
+            self.assertEqual(end["preferred_mode"], "lan")
+            self.assertEqual(mobile_pairing.descobrir_ip_lan(), "192.168.1.55")
+
+            # Nunca gera QR para localhost/loopback/0.0.0.0
+            for ruim in ("http://localhost:8765", "http://127.0.0.1:8765", "http://0.0.0.0:8765", "http://169.254.1.2:8765"):
+                with self.assertRaises(ValueError):
+                    mobile_pairing.gerar_pairing_uri(
+                        lan_url=ruim,
+                        device_id="galaxy-a34",
+                        shared_secret="segredo_muito_forte_123",
+                    )
+
+            criado = mobile_pairing.criar_ou_rotacionar(device_id="galaxy-a34")
+            self.assertIn("lan", criado["qr_variants"])
+            self.assertIn("tailscale", criado["qr_variants"])
+            ts_uri = criado["qr_variants"]["tailscale"]["pairing_uri"]
+            self.assertTrue(ts_uri.startswith("ultron://pair?url=http://100.88.12.34:8765&"))
+            ts_qs = parse_qs(urlsplit(ts_uri).query)
+            self.assertEqual(ts_qs["ks"][0], "same")
+
+            # Reabrir QR NÃO rotaciona segredo existente
+            reaberto = mobile_pairing.obter_pareamento_ativo_com_qr()
+            self.assertIsNotNone(reaberto)
+            self.assertFalse(reaberto["rotated"])
+            self.assertEqual(reaberto["device_id"], "galaxy-a34")
+            self.assertEqual(reaberto["shared_secret"], criado["shared_secret"])
+            self.assertEqual(reaberto["pairing_uri"], criado["pairing_uri"])
