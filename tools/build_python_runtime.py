@@ -1,13 +1,13 @@
-"""Gerador automatizado do runtime Python 3.12 Embedded para U.L.T.R.O.N. Desktop.
+"""Gerador automatizado do runtime Python 3.14 Embedded para U.L.T.R.O.N. Desktop.
 
 Etapas 10.2, 10.2.1 e 10.2.2: Construção, Auditoria e Homologação Final para Windows.
 
 Este script realiza de ponta a ponta:
 1. Validação estrita de integridade via hashes SHA-256 pré-homologados (python.org e get-pip.py).
 2. Extração para diretório temporário de staging totalmente isolado.
-3. Extração da biblioteca padrão de python312.zip para Lib/ (mitigando limites do zipimport).
-4. Configuração estrita de python312._pth com suporte a site, Lib e site-packages.
-5. Instalação determinística a partir do lockfile versionado oficial (tools/requirements-lock-win-py312.txt)
+3. Extração da biblioteca padrão de python314.zip para Lib/ (mitigando limites do zipimport).
+4. Configuração estrita de python314._pth com suporte a site, Lib e site-packages.
+5. Instalação determinística a partir do lockfile versionado oficial (tools/requirements-lock-win-py314.txt)
    utilizando --require-hashes e --no-deps no modo de produção padrão.
 6. Isolamento estrito de cache e temporários para o disco de build (protegendo partição C:).
 7. Verificação exaustiva de imports de módulos padrão, dependências nativas e núcleo U.L.T.R.O.N.
@@ -71,9 +71,7 @@ REQUIREMENTS_FILE = ROOT_DIR / "requirements.txt"
 
 
 def get_default_lockfile(python_version: str) -> Path:
-    if python_version.startswith("3.14"):
-        return ROOT_DIR / "tools" / "requirements-lock-win-py314.txt"
-    return ROOT_DIR / "tools" / "requirements-lock-win-py312.txt"
+    return ROOT_DIR / "tools" / "requirements-lock-win-py314.txt"
 
 
 def log(msg: str) -> None:

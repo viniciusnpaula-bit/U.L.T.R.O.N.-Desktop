@@ -350,8 +350,8 @@ def test_15_interrupcao_e_rollback_na_substituicao_atomica(tmp_path: Path) -> No
 
 
 def test_16_lockfile_versionado_oficial_existe_e_integro() -> None:
-    """Valida que tools/requirements-lock-win-py312.txt existe e contém hashes de pacotes essenciais."""
-    lockfile = ROOT_DIR / "tools" / "requirements-lock-win-py312.txt"
+    """Valida que tools/requirements-lock-win-py314.txt existe e contém hashes de pacotes essenciais."""
+    lockfile = ROOT_DIR / "tools" / "requirements-lock-win-py314.txt"
     assert lockfile.is_file(), f"Lockfile oficial {lockfile} não encontrado"
     content = lockfile.read_text(encoding="utf-8")
 

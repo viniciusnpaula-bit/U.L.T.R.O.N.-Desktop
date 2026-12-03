@@ -15,6 +15,11 @@
     "electron": "^45.1.0",
     "electron-builder": "^26.0.12"
   },
+  "overrides": {
+    "cross-spawn": ">=7.1.0",
+    "minimatch": ">=11.0.8",
+    "tar": ">=8.0.2"
+  },
   "build": {
     "appId": "com.ultron.desktop",
     "productName": "U.L.T.R.O.N. Desktop",
