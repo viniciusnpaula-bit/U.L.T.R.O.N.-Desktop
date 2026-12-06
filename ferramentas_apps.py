@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -13,6 +14,8 @@ from pathlib import Path
 import seguranca
 
 _cache_apps = {"t": 0.0, "dados": {}}
+_cache_lock = threading.Lock()
+_aquecimento_em_curso = False
 _IGNORAR_APPS = ("uninstall", "desinstal", "redistributable", "steamworks", "readme", "leia-me", "leiame")
 
 
@@ -117,8 +120,9 @@ def _jogos_epic(pasta=None):
 
 def _catalogo(forcar=False):
     """Lista de tudo que dá para abrir: {nome_normalizado: (nome, tipo, valor)}."""
-    if not forcar and _cache_apps["dados"] and time.time() - _cache_apps["t"] < 600:
-        return _cache_apps["dados"]
+    with _cache_lock:
+        if not forcar and _cache_apps["dados"] and time.time() - _cache_apps["t"] < 600:
+            return _cache_apps["dados"]
     cat = {}
     for fonte in (_apps_menu_iniciar, _atalhos_arquivos, _jogos_steam, _jogos_epic):
         try:
@@ -129,9 +133,41 @@ def _catalogo(forcar=False):
         except Exception as e:
             seguranca.log.warning(f"Catálogo de apps ({fonte.__name__}): {e}")
     cat.pop("", None)
-    _cache_apps.update(t=time.time(), dados=cat)
+    with _cache_lock:
+        _cache_apps.update(t=time.time(), dados=cat)
     seguranca.log.info(f"Catálogo de apps carregado: {len(cat)} itens")
     return cat
+
+
+def buscar_no_cache(nome: str):
+    """Consulta apenas o cache em memória já aquecido (nunca dispara subprocesso)."""
+    with _cache_lock:
+        dados = dict(_cache_apps.get("dados") or {})
+    if not dados:
+        return None, 0.0
+    return _buscar(dados, nome)
+
+
+def aquecer_catalogo_background() -> bool:
+    """Pré-aquece o catálogo de apps em thread daemon sem bloquear o boot."""
+    global _aquecimento_em_curso
+    with _cache_lock:
+        if (_cache_apps["dados"] and time.time() - _cache_apps["t"] < 600) or _aquecimento_em_curso:
+            return False
+        _aquecimento_em_curso = True
+
+    def _run():
+        global _aquecimento_em_curso
+        try:
+            _catalogo()
+        except Exception:
+            pass
+        finally:
+            with _cache_lock:
+                _aquecimento_em_curso = False
+
+    threading.Thread(target=_run, name="ultron-apps-warmup", daemon=True).start()
+    return True
 
 
 def _buscar(cat, nome):
@@ -158,9 +194,19 @@ def _resolver_app(nome, catalog_fn=None):
 def _lancar(item):
     _, tipo, valor = item
     if tipo == "appid":
-        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{valor}"])
+        proc = subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{valor}"])
+        time.sleep(0.05)
+        rc = proc.poll()
+        if rc not in (None, 0):
+            raise RuntimeError(f"Falha ao abrir aplicativo Store/UWP (código {rc}).")
     elif tipo == "arquivo" and str(valor).lower().endswith(".exe"):
         exe = Path(valor)
-        subprocess.Popen([str(exe)], cwd=str(exe.parent))
+        if not exe.is_file():
+            raise FileNotFoundError(f"Executável não encontrado: {exe}")
+        proc = subprocess.Popen([str(exe)], cwd=str(exe.parent))
+        time.sleep(0.05)
+        rc = proc.poll()
+        if rc not in (None, 0):
+            raise RuntimeError(f"Processo {exe.name} encerrou imediatamente (código {rc}).")
     else:
         os.startfile(valor)

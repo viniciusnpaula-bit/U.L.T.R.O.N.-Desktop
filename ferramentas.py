@@ -927,14 +927,23 @@ def minimizar_janelas():
     user32.IsIconic.restype = wintypes.BOOL
     minimizadas = 0
     falhas = 0
+    uac_bloqueadas = 0
     for hwnd, _title, _process in _janelas_visiveis():
+        ctypes.set_last_error(0)
         user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        err = ctypes.get_last_error()
         if user32.IsIconic(hwnd):
             minimizadas += 1
         else:
             falhas += 1
+            if err == 5:
+                uac_bloqueadas += 1
     if falhas:
-        return f"Não foi possível minimizar todas as janelas: {minimizadas} minimizada(s), {falhas} falha(s)."
+        extra_uac = (
+            f" ({uac_bloqueadas} bloqueada(s) por UAC/UIPI — executando como Administrador)"
+            if uac_bloqueadas else ""
+        )
+        return f"Não foi possível minimizar todas as janelas: {minimizadas} minimizada(s), {falhas} falha(s){extra_uac}."
     if not minimizadas:
         return "Não encontrei janelas comuns visíveis para minimizar."
     return f"Minimizei {minimizadas} janela(s) visível(is)."
@@ -961,8 +970,15 @@ def fechar_aplicativo(nome: str):
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.PostMessageW.restype = wintypes.BOOL
     hwnd, title, _process = matches[0]
+    ctypes.set_last_error(0)
     if not user32.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE; deixa o app salvar ou pedir confirmação.
-        raise ctypes.WinError(ctypes.get_last_error())
+        err = ctypes.get_last_error()
+        if err == 5:
+            return (
+                f"Não consegui fechar '{title}': a janela está executando elevada como Administrador "
+                "(bloqueio UAC/UIPI do Windows)."
+            )
+        raise ctypes.WinError(err)
     return f"Enviei o pedido para fechar '{title}'. O aplicativo ainda pode perguntar sobre arquivos não salvos."
 
 
@@ -975,37 +991,62 @@ def _cls_programa(nome, **_):
     return Classificacao(MEDIO, "programa.abrir_nao_listado", False, resumo=f"abrir o programa {nome}")
 
 
-def _app_rodando(item, nome_exibicao):
-    """True/False se o app aparece em processo ou janela; None se não der para saber."""
-    import time as _t
-    _t.sleep(1.0)
+def _app_rodando(item, nome_exibicao, max_tentativas=12, intervalo_s=0.1):
+    """True/False se o app aparece em processo ou janela via polling curto; None se URI ainda iniciando."""
     alvo = _norm(nome_exibicao)
     eh_uri = isinstance(item, (tuple, list)) and len(item) >= 2 and item[1] == "uri"
+    tentativas = max(1, int(max_tentativas))
+    psutil_mod = None
     try:
-        nomes = {p.info["name"].lower().replace(".exe", "")
-                 for p in __import__("psutil").process_iter(["name"]) if p.info.get("name")}
-        if any(alvo.split(" ")[0] in n for n in nomes):
-            return True
+        psutil_mod = __import__("psutil")
     except Exception:
-        return None
-    try:
-        titulos = [titulo for _h, titulo, _proc in _janelas_visiveis()]
-        if any(alvo in _norm(titulo) or _norm(titulo)[:12] == alvo[:12] for titulo in titulos):
-            return True
-        # Jogos via URI (Epic Games / Steam) iniciam pelo launcher e levam vários segundos.
-        if eh_uri:
+        psutil_mod = None
+
+    for idx in range(tentativas):
+        time.sleep(intervalo_s)
+        if psutil_mod is not None:
+            try:
+                nomes = {
+                    p.info["name"].lower().replace(".exe", "")
+                    for p in psutil_mod.process_iter(["name"])
+                    if p.info.get("name")
+                }
+                if alvo and any(alvo.split(" ")[0] in n for n in nomes):
+                    return True
+            except Exception:
+                return None
+        else:
             return None
-        return False
-    except Exception:
+        try:
+            titulos = [titulo for _h, titulo, _proc in _janelas_visiveis()]
+            if alvo and any(alvo in _norm(titulo) or _norm(titulo)[:12] == alvo[:12] for titulo in titulos):
+                return True
+        except Exception:
+            if idx + 1 >= tentativas:
+                return None
+    if eh_uri:
         return None
+    return False
 
 
 def _abrir_alvo(cmd):
-    """Abre um programa/URI da allowlist sem passar por shell."""
+    """Abre um programa/URI da allowlist tratando caminhos com espaço/acento sem shell frágil."""
+    texto_cmd = str(cmd or "").strip()
+    if not texto_cmd:
+        raise ValueError("Alvo vazio.")
     try:
-        os.startfile(cmd)
+        os.startfile(texto_cmd)
+        return
     except OSError:
-        subprocess.Popen(["cmd", "/c", "start", "", cmd])
+        alvo_path = Path(texto_cmd)
+        if alvo_path.exists():
+            proc = subprocess.Popen([str(alvo_path)], cwd=str(alvo_path.parent))
+        else:
+            proc = subprocess.Popen(["cmd", "/c", "start", "", texto_cmd])
+        time.sleep(0.05)
+        rc = proc.poll()
+        if rc not in (None, 0):
+            raise RuntimeError(f"Falha ao abrir '{texto_cmd}' (código {rc}).")
 
 
 @ferramenta("Abre um programa ou jogo instalado no PC (Menu Iniciar, Steam, Epic Games). "
@@ -1578,13 +1619,20 @@ def _cls_comando(comando, **_):
 @ferramenta("Ajusta o volume geral (mestre) do PC. Para controlar o som de um aplicativo isoladamente, "
             "use ajustar_volume_app.", params={"nivel": "0 a 100"})
 def ajustar_volume(nivel: int):
+    alvo = max(0, min(100, int(nivel)))
+    try:
+        import audio_apps
+        if sys.platform == "win32":
+            definido = audio_apps.definir_volume_mestre(alvo)
+            return f"Volume ajustado para {definido}%."
+    except Exception as erro:
+        seguranca.log.warning(f"WASAPI mestre falhou ({type(erro).__name__}); usando fallback de teclas.")
     pag = _pag()
-    nivel = max(0, min(100, int(nivel)))
     for _ in range(50):
         pag.press("volumedown")
-    for _ in range(round(nivel / 2)):
+    for _ in range(round(alvo / 2)):
         pag.press("volumeup")
-    return f"Volume em cerca de {nivel}%."
+    return f"Volume em cerca de {alvo}%."
 
 
 @ferramenta(
@@ -1747,8 +1795,16 @@ def info_hardware():
 
 @ferramenta("Bloqueia a tela do Windows.")
 def bloquear_tela():
+    if os.name != "nt":
+        return "Bloqueio de tela disponível apenas no Windows."
     import ctypes
-    ctypes.windll.user32.LockWorkStation()
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.LockWorkStation.argtypes = []
+    user32.LockWorkStation.restype = ctypes.c_bool
+    ctypes.set_last_error(0)
+    if not user32.LockWorkStation():
+        err = ctypes.get_last_error()
+        return f"Não consegui bloquear a tela do Windows (código {err})."
     return "Tela bloqueada."
 
 
@@ -1767,26 +1823,38 @@ def executar_comando(comando: str):
     return _dados(((r.stdout or "") + (r.stderr or ""))[:1500] or "(sem saída)")
 
 
+def _executar_shutdown(args_shutdown: list[str], sucesso_msg: str) -> str:
+    r = subprocess.run(
+        args_shutdown,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        errors="replace",
+        creationflags=0x08000000 if os.name == "nt" else 0,
+    )
+    if r.returncode != 0:
+        detalhe = ((r.stderr or "") + " " + (r.stdout or "")).strip()
+        return f"Não consegui executar o comando de energia (código {r.returncode}): {detalhe or 'erro no Windows.'}"
+    return sucesso_msg
+
+
 @ferramenta("Desliga o computador em 30 segundos (dá para cancelar).", risco=ALTO,
             classificar=lambda **_: Classificacao(ALTO, "sistema.desligar", True,
                                                   resumo="desligar o computador em 30 segundos"))
 def desligar_pc():
-    subprocess.run(["shutdown", "/s", "/t", "30"])
-    return "Desligando em 30 segundos. Diga 'parar tudo' para cancelar."
+    return _executar_shutdown(["shutdown", "/s", "/t", "30"], "Desligando em 30 segundos. Diga 'parar tudo' para cancelar.")
 
 
 @ferramenta("Reinicia o computador em 30 segundos (dá para cancelar).", risco=ALTO,
             classificar=lambda **_: Classificacao(ALTO, "sistema.reiniciar", True,
                                                   resumo="reiniciar o computador em 30 segundos"))
 def reiniciar_pc():
-    subprocess.run(["shutdown", "/r", "/t", "30"])
-    return "Reiniciando em 30 segundos. Diga 'parar tudo' para cancelar."
+    return _executar_shutdown(["shutdown", "/r", "/t", "30"], "Reiniciando em 30 segundos. Diga 'parar tudo' para cancelar.")
 
 
 @ferramenta("Cancela um desligamento ou reinício agendado.")
 def cancelar_desligamento():
-    subprocess.run(["shutdown", "/a"])
-    return "Cancelado."
+    return _executar_shutdown(["shutdown", "/a"], "Cancelado.")
 
 
 # ---------- organização de arquivos ----------

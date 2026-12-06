@@ -161,6 +161,40 @@ def _ler_bstr_com(fn_chamada) -> str:
     return "" if texto.startswith("@") else texto.strip()
 
 
+def _construir_endpoint_volume():
+    """Define sob demanda a interface COM IAudioEndpointVolume (volume mestre Windows)."""
+    from ctypes import HRESULT, POINTER, c_float, c_int, c_uint, c_void_p, c_wchar_p
+    from ctypes.wintypes import BOOL
+    from comtypes import COMMETHOD, GUID, IUnknown
+
+    class IAudioEndpointVolume(IUnknown):
+        _iid_ = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+        _methods_ = [
+            COMMETHOD([], HRESULT, "RegisterControlChangeNotify", (["in"], c_void_p, "pNotify")),
+            COMMETHOD([], HRESULT, "UnregisterControlChangeNotify", (["in"], c_void_p, "pNotify")),
+            COMMETHOD([], HRESULT, "GetChannelCount", (["out"], POINTER(c_uint), "pnChannelCount")),
+            COMMETHOD([], HRESULT, "SetMasterVolumeLevel", (["in"], c_float, "fLevelDB"),
+                      (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "SetMasterVolumeLevelScalar", (["in"], c_float, "fLevel"),
+                      (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "GetMasterVolumeLevel", (["out"], POINTER(c_float), "pfLevelDB")),
+            COMMETHOD([], HRESULT, "GetMasterVolumeLevelScalar", (["out"], POINTER(c_float), "pfLevel")),
+            COMMETHOD([], HRESULT, "SetChannelVolumeLevel", (["in"], c_uint, "nChannel"),
+                      (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "SetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"),
+                      (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "GetChannelVolumeLevel", (["in"], c_uint, "nChannel"),
+                      (["out"], POINTER(c_float), "pfLevelDB")),
+            COMMETHOD([], HRESULT, "GetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"),
+                      (["out"], POINTER(c_float), "pfLevel")),
+            COMMETHOD([], HRESULT, "SetMute", (["in"], BOOL, "bMute"),
+                      (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(BOOL), "pbMute")),
+        ]
+
+    return IAudioEndpointVolume
+
+
 def _construir_interfaces_wasapi():
     """Define sob demanda as interfaces COM do Core Audio via comtypes."""
     from ctypes import HRESULT, POINTER, c_float, c_int, c_uint, c_void_p, c_wchar_p
@@ -603,3 +637,38 @@ def controlar_volume_app(
             return f"Volume de {nome_final} ajustado para {novo}%{extra}."
     except Exception as e:
         return f"Não consegui ajustar o volume de '{nome_app}': {e}"
+
+
+def definir_volume_mestre(nivel: int) -> int:
+    """Define o volume mestre do dispositivo de saída padrão via WASAPI (0..100)."""
+    if sys.platform != "win32":
+        raise RuntimeError("Controle de volume mestre disponível apenas no Windows.")
+
+    alvo = max(0, min(100, int(nivel)))
+    import comtypes
+
+    hr = ctypes.windll.ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+    precisa_uninit = hr in (0, 1)
+    com_refs: list[object] = []
+    try:
+        clsid_enum, imm_enum, _mgr_cls, _ctl2_cls, _vol_cls = _construir_interfaces_wasapi()
+        ep_vol_cls = _construir_endpoint_volume()
+        enumerador = comtypes.CoCreateInstance(clsid_enum, imm_enum, comtypes.CLSCTX_ALL)
+        com_refs.append(enumerador)
+        dispositivo = enumerador.GetDefaultAudioEndpoint(_E_RENDER, 1)  # eMultimedia
+        com_refs.append(dispositivo)
+        iface = dispositivo.Activate(ep_vol_cls._iid_, comtypes.CLSCTX_ALL, None)
+        com_refs.append(iface)
+        endpoint_vol = iface.QueryInterface(ep_vol_cls)
+        com_refs.append(endpoint_vol)
+        endpoint_vol.SetMasterVolumeLevelScalar(alvo / 100.0, None)
+        if alvo > 0:
+            endpoint_vol.SetMute(0, None)
+        return alvo
+    finally:
+        com_refs.clear()
+        if precisa_uninit:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass

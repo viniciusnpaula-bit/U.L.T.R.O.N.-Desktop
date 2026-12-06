@@ -233,6 +233,11 @@ class DesktopRuntime:
                 unlocks_state.set_event_callback(lambda ev: self._events.put(ev))
             except Exception:
                 pass
+            try:
+                import ferramentas_apps
+                ferramentas_apps.aquecer_catalogo_background()
+            except Exception:
+                pass
             self._main.pausado.clear()
             self._shutdown_requested = False
             self._voice_state = "iniciando" if self.start_voice else "desativado"
@@ -971,6 +976,7 @@ class DesktopRuntime:
         dados["mobile_server_running"] = bool(self._mobile_api_running)
         dados["mobile_server_url"] = self._mobile_api_url
         dados["connection"] = mobile_bridge.get_bridge().connection_snapshot()
+        dados["port_conflict"] = getattr(self._mobile_server, "port_conflict", None)
         return dados
 
     def mobile_pairing_qr(self, device_id: str | None = None) -> dict:
@@ -990,6 +996,7 @@ class DesktopRuntime:
         resultado["mobile_server_running"] = bool(self._mobile_api_running)
         resultado["mobile_server_url"] = self._mobile_api_url
         resultado["connection"] = mobile_bridge.get_bridge().connection_snapshot()
+        resultado["port_conflict"] = getattr(self._mobile_server, "port_conflict", None)
         resultado["firewall"] = mobile_pairing.status_firewall_windows()
         return resultado
 
@@ -1011,6 +1018,7 @@ class DesktopRuntime:
         resultado["mobile_server_running"] = bool(self._mobile_api_running)
         resultado["mobile_server_url"] = self._mobile_api_url
         resultado["connection"] = mobile_bridge.get_bridge().connection_snapshot()
+        resultado["port_conflict"] = getattr(self._mobile_server, "port_conflict", None)
         resultado["firewall"] = mobile_pairing.status_firewall_windows()
         self._log_seg("mobile_pairing_rotate", "ALLOW", "user_requested")
         return resultado

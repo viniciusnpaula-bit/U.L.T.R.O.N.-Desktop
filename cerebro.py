@@ -857,6 +857,60 @@ def _resumir_resultados_ferramentas(executados):
     return " ".join(partes) or f"Sem resposta, {config.NOME}."
 
 
+_FERRAMENTAS_CONFIRMACAO_DIRETA = frozenset({
+    "abrir_programa",
+    "fechar_aplicativo",
+    "ajustar_volume",
+    "ajustar_volume_app",
+    "controlar_midia",
+    "ajustar_brilho",
+    "alternar_modo_escuro",
+    "bloquear_tela",
+    "minimizar_janelas",
+})
+
+
+def _confirmar_ferramenta_direta(nome_fn: str, args: dict, res: str) -> str:
+    """Devolve confirmação verbal curta no tom do perfil ativo sem 2ª volta ao LLM."""
+    bruto = str(res or "").strip()
+    if not bruto:
+        return "Feito."
+    if bruto.startswith(("Não ", "Pedi para abrir", "Encontrei várias", "Preciso de", "Ação de mídia", "O tema ")):
+        return personalidade.filtrar_servilismo(bruto)
+    mapa_chave = {
+        "abrir_programa": "abrir_app",
+        "fechar_aplicativo": "fechar_app",
+        "ajustar_volume": "volume_exato",
+        "ajustar_volume_app": "volume_app",
+        "ajustar_brilho": "brilho",
+        "alternar_modo_escuro": "modo_escuro",
+        "bloquear_tela": "bloquear_tela",
+        "minimizar_janelas": "minimizar",
+    }
+    if nome_fn == "controlar_midia":
+        sub = str((args or {}).get("acao") or "").strip().lower()
+        chave_midia = {
+            "pausar": "midia_pausar", "pause": "midia_pausar",
+            "continuar": "midia_continuar", "retomar": "midia_continuar",
+            "proxima": "midia_proxima", "next": "midia_proxima",
+            "anterior": "midia_anterior", "previous": "midia_anterior",
+            "volume_mais": "volume_aumentar", "volume_menos": "volume_diminuir",
+            "mudo": "volume_mutar",
+        }.get(sub)
+        if chave_midia and bruto == "Feito.":
+            return personalidade.confirmacao_perfil(chave_midia)
+        return personalidade.filtrar_servilismo(bruto)
+    chave = mapa_chave.get(nome_fn)
+    if chave:
+        detalhe = ""
+        if nome_fn in ("abrir_programa", "fechar_aplicativo"):
+            detalhe = str((args or {}).get("nome") or "").strip()
+        elif nome_fn in ("ajustar_volume", "ajustar_brilho") and "nivel" in (args or {}):
+            detalhe = f"{args['nivel']}%"
+        return personalidade.confirmacao_perfil(chave, detalhe=detalhe)
+    return personalidade.filtrar_servilismo(bruto)
+
+
 def _loop(msgs, confirmar, origem, primeira_msg=None, estado_registro=None,
           *, tools=_TOOLS_DEFAULT, excluir_provedores=None):
     bloqueadas = {}
@@ -947,6 +1001,13 @@ def _loop(msgs, confirmar, origem, primeira_msg=None, estado_registro=None,
             _rastrear(origem, "tool_finished", nome_fn, "tool_call", "returned" if estado == "success" else estado)
             executados.append((nome_fn, estado, res))
             msgs.append({"role": "tool", "tool_call_id": cid, "content": res[:4000]})
+        if len(chamadas) == 1 and len(executados) == 1:
+            nome_unico, estado_unico, res_unico = executados[0]
+            if estado_unico == "success" and nome_unico in _FERRAMENTAS_CONFIRMACAO_DIRETA:
+                if estado_registro is not None and estado_registro.get("registro") is None:
+                    estado_registro["registro"] = registro.NEUTRO
+                    registro.registrar(registro.NEUTRO)
+                return _confirmar_ferramenta_direta(nome_unico, chamadas[0][2], res_unico)
     trat = personalidade.tratamento_ativo(config.NOME)
     return f"Passei do limite de passos nessa tarefa, {trat}." if trat else "Passei do limite de passos nessa tarefa."
 
@@ -1453,6 +1514,84 @@ def _executar_acao_rapida(acao, executar, confirmar, origem):
         if str(res_app or "").startswith("Abrindo ") or str(res_app or "").endswith(" aberto."):
             return personalidade.confirmacao_perfil("abrir_app", detalhe=nome_app)
         return res_app
+    if acao.startswith("fechar_app:"):
+        nome_app = acao.split(":", 1)[1].strip()
+        res_f = _executar_etapa(
+            executar, "fechar_aplicativo", "fast_path", "fechar_aplicativo",
+            {"nome": nome_app}, confirmar, origem,
+            lambda resultado: str(resultado or "").startswith("Enviei o pedido para fechar "),
+        )
+        if str(res_f or "").startswith("Enviei o pedido para fechar "):
+            return personalidade.confirmacao_perfil("fechar_app", detalhe=nome_app)
+        return res_f
+    if acao.startswith("volume_exato:"):
+        nivel = int(acao.split(":", 1)[1])
+        res_v = _executar_etapa(
+            executar, "ajustar_volume", "fast_path", "ajustar_volume",
+            {"nivel": nivel}, confirmar, origem,
+            lambda resultado: "Volume" in str(resultado or ""),
+        )
+        if not str(res_v or "").startswith(("AÇÃO NEGADA", "Cancelado", "Erro", "Não ")):
+            return personalidade.confirmacao_perfil("volume_exato", detalhe=f"{nivel}%")
+        return res_v
+    if acao.startswith("volume_app:"):
+        _, app_alvo, sub_acao, nivel_str = acao.split(":", 3)
+        nivel_int = int(nivel_str)
+        res_va = _executar_etapa(
+            executar, "ajustar_volume_app", "fast_path", "ajustar_volume_app",
+            {"aplicativo": app_alvo, "nivel": nivel_int, "acao": sub_acao}, confirmar, origem,
+            lambda resultado: not str(resultado or "").startswith(("AÇÃO NEGADA", "Cancelado", "Erro", "Não ")),
+        )
+        if not str(res_va or "").startswith(("AÇÃO NEGADA", "Cancelado", "Erro", "Não ")):
+            detalhe = f"{app_alvo} {nivel_int}%" if nivel_int >= 0 else app_alvo
+            return personalidade.confirmacao_perfil("volume_app", detalhe=detalhe)
+        return res_va
+    if acao.startswith("brilho:"):
+        nivel = int(acao.split(":", 1)[1])
+        res_b = _executar_etapa(
+            executar, "ajustar_brilho", "fast_path", "ajustar_brilho",
+            {"nivel": nivel}, confirmar, origem,
+            lambda resultado: str(resultado or "").startswith("Brilho em "),
+        )
+        if str(res_b or "").startswith("Brilho em "):
+            return personalidade.confirmacao_perfil("brilho", detalhe=f"{nivel}%")
+        return res_b
+    if acao.startswith("modo_escuro:"):
+        modo_esc = acao.split(":", 1)[1].strip()
+        ligar_val = True if modo_esc == "ligar" else (False if modo_esc == "desligar" else None)
+        res_m = _executar_etapa(
+            executar, "alternar_modo_escuro", "fast_path", "alternar_modo_escuro",
+            {"ligar": ligar_val}, confirmar, origem,
+            lambda resultado: not str(resultado or "").startswith(("AÇÃO NEGADA", "Cancelado", "Não ", "O modo escuro")),
+        )
+        if not str(res_m or "").startswith(("AÇÃO NEGADA", "Cancelado", "Não ", "O modo escuro")):
+            return personalidade.confirmacao_perfil("modo_escuro")
+        return res_m
+    if acao == "bloquear_tela":
+        res_bl = _executar_etapa(
+            executar, "bloquear_tela", "fast_path", "bloquear_tela",
+            {}, confirmar, origem,
+            lambda resultado: str(resultado or "") == "Tela bloqueada.",
+        )
+        if str(res_bl or "") == "Tela bloqueada.":
+            return personalidade.confirmacao_perfil("bloquear_tela")
+        return res_bl
+    if acao.startswith("lembrete_rapido:"):
+        minutos_s, texto_l = acao.split(":", 1)[1].split("|", 1)
+        res_l = _executar_etapa(
+            executar, "criar_lembrete", "fast_path", "criar_lembrete",
+            {"texto": texto_l, "minutos": float(minutos_s)}, confirmar, origem,
+            lambda resultado: not str(resultado or "").startswith(("AÇÃO NEGADA", "Cancelado", "Erro")),
+        )
+        if not str(res_l or "").startswith(("AÇÃO NEGADA", "Cancelado", "Erro")):
+            return personalidade.confirmacao_perfil("lembrete_rapido", detalhe=f"{minutos_s} min")
+        return res_l
+    if acao == "status_pc":
+        return _executar_etapa(
+            executar, "info_sistema", "fast_path", "info_sistema",
+            {}, confirmar, origem,
+            lambda resultado: not str(resultado or "").startswith(("AÇÃO NEGADA", "Cancelado", "Erro")),
+        )
     if acao == "celular:status":
         return _executar_etapa(
             executar, "celular_status", "tool_call", "celular_status", {},
