@@ -6,6 +6,16 @@ const { createApiClient } = require('./api');
 const { validarUrlExterna } = require('./links');
 const { criarRespostaPalco, abrirPdfPalco } = require('./palco-protocol');
 
+for (const sw of [
+  'disable-background-networking',
+  'disable-component-update',
+  'disable-sync',
+  'no-pings',
+]) {
+  app.commandLine.appendSwitch(sw);
+}
+app.commandLine.appendSwitch('renderer-process-limit', '1');
+
 // O palco entrega mídia por um esquema próprio: a interface recebe um id
 // opaco, nunca o caminho absoluto do arquivo nem o token da API.
 protocol.registerSchemesAsPrivileged([{
@@ -38,6 +48,9 @@ const ISLAND_STYLES = Object.freeze(['island', 'orb']);
 const ISLAND_COMPACT_TOP = Object.freeze({ width: 256, height: 40 });
 const ISLAND_COMPACT_SIDE = Object.freeze({ width: 46, height: 144 });
 const ISLAND_EXPANDED = Object.freeze({ width: 460, height: 256 });
+const ISLAND_SURFACE_TOP = Object.freeze({ width: 480, height: 320 });
+const ISLAND_SURFACE_SIDE = Object.freeze({ width: 480, height: 320 });
+const HIT_RECT_MARGIN_PX = 6;
 const ORB_COMPACT = Object.freeze({ width: 116, height: 116 });
 const ORB_EXPANDED = Object.freeze({ width: 492, height: 320 });
 let mainWindow;
@@ -59,6 +72,12 @@ let orbTeleportSeq = 0;
 let orbTeleportOutSeq = 0;
 let orbTeleportPhase = 'idle';
 let islandHiddenByFullscreen = false;
+let miniMouseIgnored = true;
+let islandHitRects = [];
+let miniCursorGuardTimer = null;
+let sseStream = null;
+let sseAbortController = null;
+let mainWindowVisibleState = true;
 let zoomsEnabled = false;
 let lockPendente = false;
 let telemetrySubscribed = false;
@@ -454,8 +473,11 @@ function registerApiHandlers() {
       if (fullscreen) {
         if (orbRestoreTimer) { clearTimeout(orbRestoreTimer); orbRestoreTimer = null; }
         islandHiddenByFullscreen = true;
+        islandExpanded = false;
+        setMiniMousePassthrough(true);
         if (miniWindow.isVisible()) miniWindow.hide();
         stopOrbTeleportTimer();
+        syncIslandVisibility();
       } else if (saiuDeFullscreen || islandHiddenByFullscreen || !miniWindow.isVisible() || miniWindow.isMinimized()) {
         garantirOrbeVisivel(true);
         if (saiuDeFullscreen || islandHiddenByFullscreen) {
@@ -524,6 +546,34 @@ function registerApiHandlers() {
   ipcMain.on('hud:action-result', (event, requestId, accepted) => {
     if (!isSender(event, mainWindow) || !Number.isSafeInteger(requestId)) return;
     pendingActions.get(requestId)?.(accepted);
+  });
+  ipcMain.on('hud:hit-rects', (event, rects) => {
+    if (!isSender(event, miniWindow) || !Array.isArray(rects)) return;
+    const valid = [];
+    for (const r of rects.slice(0, 16)) {
+      if (!r || typeof r !== 'object') continue;
+      const x = Number(r.x);
+      const y = Number(r.y);
+      const width = Number(r.width);
+      const height = Number(r.height);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+        valid.push({ x, y, width, height });
+      }
+    }
+    islandHitRects = valid;
+  });
+  ipcMain.on('hud:mouse-passthrough', (event, ignore) => {
+    if (!isSender(event, miniWindow)) return;
+    setMiniMousePassthrough(ignore !== false);
+  });
+  ipcMain.handle('island:visibility', (event, payload) => {
+    const fromMain = isSender(event, mainWindow);
+    const fromMini = isSender(event, miniWindow);
+    if (!fromMain && !fromMini) return null;
+    if (payload && typeof payload === 'object' && typeof payload.main_visible === 'boolean') {
+      mainWindowVisibleState = payload.main_visible;
+    }
+    return syncIslandVisibility();
   });
 }
 
@@ -754,7 +804,7 @@ function islandBounds(expanded, pos = islandPosition) {
   }
   const area = screen.getPrimaryDisplay().bounds;
   const side = pos === 'right' || pos === 'left';
-  const spec = expanded ? ISLAND_EXPANDED : (side ? ISLAND_COMPACT_SIDE : ISLAND_COMPACT_TOP);
+  const spec = side ? ISLAND_SURFACE_SIDE : ISLAND_SURFACE_TOP;
   const width = Math.min(spec.width, area.width - 16);
   const height = Math.min(spec.height, area.height - 16);
   if (pos === 'right') {
@@ -790,10 +840,146 @@ function islandBounds(expanded, pos = islandPosition) {
 function resizeMiniWindow(expanded) {
   islandExpanded = Boolean(expanded);
   const layout = islandStyle === 'orb' ? computeOrbLayout(islandExpanded) : { side: 'left', orbOffsetY: 0 };
-  if (!miniWindow || miniWindow.isDestroyed()) return { side: layout.side, orbOffsetY: layout.orbOffsetY };
-  miniWindow.setBounds(islandBounds(islandExpanded, islandPosition), false);
-  syncOrbTeleportTimer();
+  if (!miniWindow || miniWindow.isDestroyed()) {
+    syncIslandVisibility();
+    return { side: layout.side, orbOffsetY: layout.orbOffsetY };
+  }
+  if (islandStyle === 'orb') {
+    miniWindow.setBounds(islandBounds(islandExpanded, islandPosition), false);
+    syncOrbTeleportTimer();
+  }
+  syncIslandVisibility();
   return { side: layout.side, orbOffsetY: layout.orbOffsetY };
+}
+
+function stopMiniCursorGuard() {
+  if (miniCursorGuardTimer) {
+    clearInterval(miniCursorGuardTimer);
+    miniCursorGuardTimer = null;
+  }
+}
+
+function cursorInsideHitRects(point, winBounds) {
+  if (!point || !winBounds || !islandHitRects.length) return false;
+  const lx = point.x - winBounds.x;
+  const ly = point.y - winBounds.y;
+  for (const r of islandHitRects) {
+    if (
+      lx >= r.x - HIT_RECT_MARGIN_PX
+      && lx <= r.x + r.width + HIT_RECT_MARGIN_PX
+      && ly >= r.y - HIT_RECT_MARGIN_PX
+      && ly <= r.y + r.height + HIT_RECT_MARGIN_PX
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function setMiniMousePassthrough(ignore) {
+  if (!miniWindow || miniWindow.isDestroyed()) {
+    stopMiniCursorGuard();
+    miniMouseIgnored = true;
+    return true;
+  }
+  const forceIgnore = Boolean(islandHiddenByFullscreen || lastHudSnapshot?.fullscreen);
+  const nextIgnore = forceIgnore ? true : Boolean(ignore);
+  if (nextIgnore !== miniMouseIgnored) {
+    miniMouseIgnored = nextIgnore;
+    try {
+      if (nextIgnore) {
+        miniWindow.setIgnoreMouseEvents(true, { forward: true });
+      } else {
+        miniWindow.setIgnoreMouseEvents(false);
+      }
+    } catch {}
+  }
+  if (nextIgnore) {
+    stopMiniCursorGuard();
+  } else if (!miniCursorGuardTimer) {
+    miniCursorGuardTimer = setInterval(() => {
+      if (!miniWindow || miniWindow.isDestroyed() || islandHiddenByFullscreen || lastHudSnapshot?.fullscreen) {
+        setMiniMousePassthrough(true);
+        return;
+      }
+      if (!islandHitRects.length) return;
+      try {
+        const pt = screen.getCursorScreenPoint();
+        const bounds = miniWindow.getBounds();
+        if (!cursorInsideHitRects(pt, bounds)) {
+          setMiniMousePassthrough(true);
+        }
+      } catch {
+        setMiniMousePassthrough(true);
+      }
+    }, 120);
+    miniCursorGuardTimer.unref?.();
+  }
+  return miniMouseIgnored;
+}
+
+function syncIslandVisibility() {
+  const miniVisible = Boolean(miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible() && !islandHiddenByFullscreen);
+  const mainVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindowVisibleState);
+  return api.setIslandVisibility({
+    visible: miniVisible,
+    expanded: Boolean(miniVisible && islandExpanded),
+    main_visible: mainVisible,
+    client_pid: process.pid,
+  }).catch(() => null);
+}
+
+function dispatchSseFrame(frame) {
+  if (!frame || typeof frame !== 'object') return;
+  if (frame.event === 'island:lifecycle') {
+    const fullscreen = frame.data?.fullscreen === true || frame.data?.state === 'hidden_fullscreen';
+    if (fullscreen) {
+      islandHiddenByFullscreen = true;
+      islandExpanded = false;
+      setMiniMousePassthrough(true);
+      if (miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()) {
+        miniWindow.hide();
+      }
+      stopOrbTeleportTimer();
+    } else if (islandHiddenByFullscreen) {
+      islandHiddenByFullscreen = false;
+      if (miniWindow && !miniWindow.isDestroyed()) {
+        garantirOrbeVisivel(true);
+      }
+    }
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('api:push-event', frame);
+  }
+  if (miniWindow && !miniWindow.isDestroyed()) {
+    miniWindow.webContents.send('island:event', frame);
+  }
+}
+
+function startPushStream() {
+  stopPushStream();
+  sseAbortController = new AbortController();
+  sseStream = api.openEventStream({
+    signal: sseAbortController.signal,
+    onStatus: status => {
+      const ev = { event: status === 'online' ? 'ULTRON_ONLINE' : 'ULTRON_OFFLINE', data: {} };
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('api:push-event', ev);
+      if (miniWindow && !miniWindow.isDestroyed()) miniWindow.webContents.send('island:event', ev);
+      if (status === 'online') syncIslandVisibility();
+    },
+    onEvent: dispatchSseFrame,
+  });
+}
+
+function stopPushStream() {
+  if (sseAbortController) {
+    try { sseAbortController.abort(); } catch {}
+    sseAbortController = null;
+  }
+  if (sseStream) {
+    try { sseStream.close(); } catch {}
+    sseStream = null;
+  }
 }
 
 function garantirOrbeVisivel(reafirmar = false) {
@@ -832,16 +1018,29 @@ function createMiniWindow() {
     webPreferences: { preload: path.join(__dirname, 'mini-preload.js'), contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
   miniWindow.setAlwaysOnTop(true, 'screen-saver');
+  miniWindow.setIgnoreMouseEvents(true, { forward: true });
+  miniMouseIgnored = true;
   secureLocalWindow(miniWindow, file);
   miniWindow.on('minimize', () => {
+    setMiniMousePassthrough(true);
     if (!lastHudSnapshot?.fullscreen) setTimeout(() => garantirOrbeVisivel(true), 60);
   });
+  miniWindow.on('blur', () => setMiniMousePassthrough(true));
+  miniWindow.on('hide', () => {
+    setMiniMousePassthrough(true);
+    syncIslandVisibility();
+  });
+  miniWindow.on('show', () => syncIslandVisibility());
   miniWindow.on('closed', () => {
     stopOrbTeleportTimer();
+    stopMiniCursorGuard();
+    islandHitRects = [];
+    miniMouseIgnored = true;
     if (orbRestoreTimer) { clearTimeout(orbRestoreTimer); orbRestoreTimer = null; }
     miniWindow = null;
     islandExpanded = false;
     islandHiddenByFullscreen = false;
+    syncIslandVisibility();
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('hud:visibility', false);
       if (!quitting && !mainWindow.isVisible()) closingFromIsland = true;
@@ -919,12 +1118,21 @@ function createWindow() {
       createMiniWindow();
     }
   });
+  mainWindow.on('show', () => {
+    mainWindowVisibleState = true;
+    syncIslandVisibility();
+  });
+  mainWindow.on('hide', () => {
+    mainWindowVisibleState = false;
+    syncIslandVisibility();
+  });
   mainWindow.on('closed', () => {
     if (telemetrySubscribed) {
       telemetrySubscribed = false;
       api.telemetrySubscribe('unsubscribe', { reason: 'tab_close' }).catch(() => {});
     }
     mainWindow = null;
+    syncIslandVisibility();
   });
   mainWindow.loadFile(indexFile);
 }
@@ -955,6 +1163,7 @@ if (!gotSingleInstanceLock) {
     fixYoutubeEmbedHeaders();
     Menu.setApplicationMenu(null);
     createWindow();
+    startPushStream();
     registrarEnergia();
     restringirCamera();
     screen.on('display-metrics-changed', () => {
@@ -962,7 +1171,11 @@ if (!gotSingleInstanceLock) {
         garantirOrbeVisivel(true);
       }
     });
-    app.on('before-quit', () => { quitting = true; });
+    app.on('before-quit', () => {
+      quitting = true;
+      stopPushStream();
+      stopMiniCursorGuard();
+    });
     app.on('activate', () => {
       if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); }
       else createWindow();

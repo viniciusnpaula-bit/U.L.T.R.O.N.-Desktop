@@ -1,5 +1,8 @@
+const http = require('node:http');
+
 const API_PREFIX = '/api/v1';
 const REQUEST_TIMEOUT_MS = 12000;
+const SSE_RECONNECT_BACKOFF_MS = Object.freeze([500, 1000, 2000, 5000]);
 const UNLOCK_TIMEOUT_MS = 70000;
 const MAX_COMMAND_LENGTH = 4000;
 const FLUXO_ID_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
@@ -58,7 +61,39 @@ function assertSkillsPayload(data) {
   return payload;
 }
 
-function createApiClient({ baseUrl, token, fetchImpl = fetch }) {
+function parseSseChunk(state, chunk, onFrame) {
+  const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+  state.buffer += text;
+  let nl;
+  while ((nl = state.buffer.indexOf('\n')) !== -1) {
+    let line = state.buffer.slice(0, nl);
+    state.buffer = state.buffer.slice(nl + 1);
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    if (line === '') {
+      if (state.dataLines.length > 0) {
+        onFrame({
+          id: state.id || null,
+          event: state.event || 'message',
+          data: state.dataLines.join('\n'),
+        });
+      }
+      state.event = '';
+      state.id = '';
+      state.dataLines = [];
+      continue;
+    }
+    if (line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') state.event = value;
+    else if (field === 'data') state.dataLines.push(value);
+    else if (field === 'id' && !value.includes('\0')) state.id = value;
+  }
+}
+
+function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http }) {
   let url;
   try {
     url = new URL(baseUrl);
@@ -266,7 +301,140 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch }) {
       }
       return request('POST', '/mobile/telemetry/subscribe', payload);
     },
+    setIslandVisibility: (opts = {}) => {
+      if (!opts || typeof opts !== 'object' || typeof opts.visible !== 'boolean') {
+        throw new TypeError('Estado de visibilidade da ilha inválido.');
+      }
+      const payload = { visible: opts.visible };
+      if (typeof opts.expanded === 'boolean') payload.expanded = opts.expanded;
+      if (typeof opts.main_visible === 'boolean') payload.main_visible = opts.main_visible;
+      if (Number.isInteger(opts.client_pid) && opts.client_pid > 0) payload.client_pid = opts.client_pid;
+      return request('POST', '/island/visibility', payload);
+    },
+    openEventStream: ({
+      onEvent = () => {},
+      onStatus = () => {},
+      signal,
+      streamHttpImpl = httpImpl,
+      backoffMs = SSE_RECONNECT_BACKOFF_MS,
+    } = {}) => {
+      let closed = Boolean(signal?.aborted);
+      let attempt = 0;
+      let reconnectTimer = null;
+      let activeReq = null;
+      let lastEventId = null;
+      let wasOnline = false;
+      const delays = Array.isArray(backoffMs) && backoffMs.length ? backoffMs : SSE_RECONNECT_BACKOFF_MS;
+
+      const close = () => {
+        if (closed && !reconnectTimer && !activeReq) return;
+        closed = true;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (activeReq) {
+          try { activeReq.destroy(); } catch {}
+          activeReq = null;
+        }
+      };
+
+      const scheduleReconnect = () => {
+        if (closed || signal?.aborted) return;
+        if (wasOnline) {
+          wasOnline = false;
+          try { onStatus('offline'); } catch {}
+        }
+        if (reconnectTimer) return;
+        const delay = delays[Math.min(attempt, delays.length - 1)];
+        attempt = Math.min(attempt + 1, delays.length - 1);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, delay);
+        reconnectTimer.unref?.();
+      };
+
+      const connect = () => {
+        if (closed || signal?.aborted) return;
+        const headers = {
+          Accept: 'text/event-stream',
+          'X-ULTRON-Token': token,
+          Host: url.host,
+        };
+        if (lastEventId !== null) headers['Last-Event-ID'] = String(lastEventId);
+        let req;
+        try {
+          req = streamHttpImpl.request(
+            {
+              hostname: url.hostname,
+              port: Number(url.port),
+              path: `${API_PREFIX}/stream`,
+              method: 'GET',
+              headers,
+            },
+            res => {
+              if (closed || signal?.aborted) {
+                try { res.destroy(); } catch {}
+                return;
+              }
+              if (res.statusCode !== 200) {
+                res.resume?.();
+                activeReq = null;
+                scheduleReconnect();
+                return;
+              }
+              res.socket?.setTimeout?.(0);
+              attempt = 0;
+              if (!wasOnline) {
+                wasOnline = true;
+                try { onStatus('online'); } catch {}
+              }
+              const sseState = { buffer: '', event: '', id: '', dataLines: [] };
+              res.setEncoding?.('utf8');
+              res.on('data', chunk => {
+                parseSseChunk(sseState, chunk, frame => {
+                  if (frame.id !== null) lastEventId = frame.id;
+                  let parsed = {};
+                  try {
+                    parsed = frame.data ? JSON.parse(frame.data) : {};
+                  } catch {
+                    parsed = { raw: frame.data };
+                  }
+                  try { onEvent({ id: frame.id, event: frame.event, data: parsed }); } catch {}
+                });
+              });
+              res.on('end', () => {
+                if (activeReq === req) activeReq = null;
+                if (!closed) scheduleReconnect();
+              });
+              res.on('error', () => {
+                if (activeReq === req) activeReq = null;
+                if (!closed) scheduleReconnect();
+              });
+            },
+          );
+        } catch {
+          scheduleReconnect();
+          return;
+        }
+        activeReq = req;
+        req.setTimeout?.(0);
+        req.on('error', () => {
+          if (activeReq === req) activeReq = null;
+          if (!closed) scheduleReconnect();
+        });
+        req.end();
+      };
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) return Object.freeze({ close });
+        signal.addEventListener('abort', close, { once: true });
+      }
+      connect();
+      return Object.freeze({ close });
+    },
   });
 }
 
-module.exports = { createApiClient };
+module.exports = { createApiClient, parseSseChunk };

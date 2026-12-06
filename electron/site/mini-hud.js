@@ -34,6 +34,10 @@ let lastTeleportOutSeq = 0;
 let teleportAnimTimer = null;
 let wavePhase = 0;
 let waveEnergy = 0.1;
+let fullscreenLocked = false;
+let mousePassthrough = true;
+let cachedHitRects = [];
+const HIT_RECT_MARGIN_PX = 6;
 
 function sincronizarMotoresOrbe() {
   if (document.hidden) {
@@ -71,7 +75,7 @@ function mouseSobreAtivo() {
 }
 
 async function aplicarExpansao(abrir) {
-  const proximo = Boolean(abrir);
+  const proximo = fullscreenLocked ? false : Boolean(abrir);
   if (proximo === expanded) return;
   const seq = ++animSeq;
   clearTimeout(shrinkWindowTimer);
@@ -86,6 +90,7 @@ async function aplicarExpansao(abrir) {
       if (seq !== animSeq) return;
       island.dataset.expanded = 'true';
       freeCore.dataset.expanded = 'true';
+      atualizarHitRects();
     });
   } else {
     expanded = false;
@@ -93,10 +98,12 @@ async function aplicarExpansao(abrir) {
     desarmarQuit();
     island.dataset.expanded = 'false';
     freeCore.dataset.expanded = 'false';
+    atualizarHitRects();
     shrinkWindowTimer = setTimeout(async () => {
       if (seq !== animSeq || expanded) return;
       const layout = await window.ultron?.setIslandExpanded?.(false).catch(() => null);
       if (activeStyle === 'orb') aplicarLayoutOrbe(layout);
+      atualizarHitRects();
     }, 310);
   }
 }
@@ -148,6 +155,7 @@ function acionarQuit(btn) {
 
 /* ── Interações Dynamic Island ───────────────────────────────────────────── */
 island.addEventListener('mouseenter', () => {
+  if (fullscreenLocked) return;
   clearTimeout(collapseTimer);
   if (islandMode === 'auto' || islandMode === 'hover') aplicarExpansao(true);
 });
@@ -156,6 +164,7 @@ island.addEventListener('mouseleave', () => {
   if (islandMode === 'auto' || islandMode === 'hover') agendarRecolher(280);
 });
 $('islandToggleArea').addEventListener('click', () => {
+  if (fullscreenLocked) return;
   pinned = !expanded;
   aplicarExpansao(!expanded);
 });
@@ -227,6 +236,7 @@ coreOrbBtn.addEventListener('keydown', event => {
 });
 
 freeCore.addEventListener('mouseenter', () => {
+  if (fullscreenLocked) return;
   clearTimeout(collapseTimer);
   if (!dragState && (islandMode === 'auto' || islandMode === 'hover')) aplicarExpansao(true);
 });
@@ -451,10 +461,146 @@ function pintar(snapshot) {
   freeOrb.definir(orbEstado);
 }
 
-const pararSnapshot = window.ultron?.onHudSnapshot?.(pintar);
-window.ultron?.getHudSnapshot?.().then(snapshot => { if (snapshot) pintar(snapshot); });
+function atualizarHitRects() {
+  const alvos = activeStyle === 'orb'
+    ? (expanded ? [coreAnchor, $('coreCard')] : [coreOrbBtn, $('coreMicFab')])
+    : [island];
+  const rects = [];
+  for (const el of alvos) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      rects.push({
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      });
+    }
+  }
+  cachedHitRects = rects;
+  window.ultron?.setHitRects?.(rects);
+}
 
-document.addEventListener('visibilitychange', sincronizarMotoresOrbe);
+function pontoEmHitRects(x, y) {
+  for (const r of cachedHitRects) {
+    if (
+      x >= r.x - HIT_RECT_MARGIN_PX
+      && x <= r.x + r.width + HIT_RECT_MARGIN_PX
+      && y >= r.y - HIT_RECT_MARGIN_PX
+      && y <= r.y + r.height + HIT_RECT_MARGIN_PX
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function definirPassthrough(ignorar) {
+  const proximo = fullscreenLocked ? true : Boolean(ignorar);
+  if (proximo === mousePassthrough) return;
+  mousePassthrough = proximo;
+  window.ultron?.setMousePassthrough?.(proximo);
+}
+
+function aplicarEventoPushIlha(frame) {
+  if (!frame || typeof frame !== 'object') return;
+  const ev = frame.event;
+  const data = frame.data || {};
+  if (ev === 'island:lifecycle') {
+    const fs = data.fullscreen === true || data.state === 'hidden_fullscreen';
+    fullscreenLocked = fs;
+    if (fs) {
+      pinned = false;
+      clearTimeout(collapseTimer);
+      clearTimeout(autoActivityTimer);
+      aplicarExpansao(false);
+      definirPassthrough(true);
+    }
+    return;
+  }
+  if (ev === 'island:system_badges') {
+    if (Number.isFinite(data.cpu_percent)) {
+      const cpuTxt = `CPU ${Math.round(data.cpu_percent)}%`;
+      $('hudCpu').textContent = cpuTxt;
+      $('coreCpu').textContent = cpuTxt;
+    }
+    if (Number.isFinite(data.ram_percent)) {
+      const ramTxt = `RAM ${Math.round(data.ram_percent)}%`;
+      $('hudRam').textContent = ramTxt;
+      $('coreRam').textContent = ramTxt;
+    }
+    if (typeof data.mic_muted === 'boolean') {
+      const paused = data.mic_muted;
+      $('islandMicQuick').setAttribute('aria-pressed', String(paused));
+      $('coreMicFab').setAttribute('aria-pressed', String(paused));
+      for (const id of ['actMic', 'coreActMic']) {
+        $(id).dataset.active = String(paused);
+        $(id).textContent = paused ? 'Mudo' : 'Mic';
+      }
+    }
+    if (Number.isFinite(data.mic_level) || typeof data.speaking === 'boolean' || typeof data.mic_capturing === 'boolean') {
+      const thresh = Number(data.mic_threshold) || 0;
+      const lvl = Number(data.mic_level) || 0;
+      const micNorm = thresh > 0 ? Math.min(1, Math.max(0, lvl / thresh)) : 0;
+      const speaking = data.speaking === true;
+      const capturing = data.mic_capturing === true;
+      const paused = data.mic_muted === true;
+      waveEnergy = paused ? 0.05 : speaking ? 0.85 : capturing ? Math.max(0.35, micNorm) : 0.14;
+      const orbEstado = {
+        energia: speaking ? 0.82 : capturing ? Math.max(0.35, micNorm) : 0.16,
+        brilho: 0.94,
+      };
+      islandOrb.definir(orbEstado);
+      freeOrb.definir(orbEstado);
+    }
+  }
+}
+
+document.addEventListener('pointermove', event => {
+  if (fullscreenLocked) {
+    definirPassthrough(true);
+    return;
+  }
+  if (dragState) {
+    definirPassthrough(false);
+    return;
+  }
+  if (!cachedHitRects.length) atualizarHitRects();
+  definirPassthrough(!pontoEmHitRects(event.clientX, event.clientY));
+});
+document.documentElement.addEventListener('mouseleave', () => {
+  if (!dragState) definirPassthrough(true);
+});
+window.addEventListener('blur', () => {
+  dragState = null;
+  definirPassthrough(true);
+});
+
+const hitObserver = typeof ResizeObserver === 'function'
+  ? new ResizeObserver(() => atualizarHitRects())
+  : null;
+hitObserver?.observe(island);
+hitObserver?.observe(freeCore);
+island.addEventListener('transitionend', atualizarHitRects);
+$('coreCard').addEventListener('transitionend', atualizarHitRects);
+
+const pararSnapshot = window.ultron?.onHudSnapshot?.(snap => {
+  pintar(snap);
+  atualizarHitRects();
+});
+const pararIslandEvent = window.ultron?.onIslandEvent?.(aplicarEventoPushIlha);
+window.ultron?.getHudSnapshot?.().then(snapshot => {
+  if (snapshot) pintar(snapshot);
+  atualizarHitRects();
+});
+atualizarHitRects();
+
+document.addEventListener('visibilitychange', () => {
+  sincronizarMotoresOrbe();
+  if (document.hidden) definirPassthrough(true);
+  else atualizarHitRects();
+});
 
 window.addEventListener('beforeunload', () => {
   clearInterval(waveTimer);
@@ -463,7 +609,9 @@ window.addEventListener('beforeunload', () => {
   clearTimeout(autoActivityTimer);
   clearTimeout(quitArmTimer);
   clearTimeout(teleportAnimTimer);
+  hitObserver?.disconnect();
   if (typeof pararSnapshot === 'function') pararSnapshot();
+  if (typeof pararIslandEvent === 'function') pararIslandEvent();
   (islandOrb.destruir || islandOrb.parar).call(islandOrb);
   (freeOrb.destruir || freeOrb.parar).call(freeOrb);
 });

@@ -74,6 +74,12 @@ contextBridge.exposeInMainWorld('ultron', Object.freeze({
   quitApp: () => ipcRenderer.invoke('app:quit'),
   toggleHud: () => ipcRenderer.invoke('hud:toggle'),
   publishHudSnapshot: snapshot => ipcRenderer.invoke('hud:publish', snapshot),
+  setIslandVisibility: payload => ipcRenderer.invoke('island:visibility', payload),
+  onPushEvent: callback => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('api:push-event', listener);
+    return () => ipcRenderer.removeListener('api:push-event', listener);
+  },
   onHudVisibility: callback => {
     const listener = (_event, visible) => callback(visible === true);
     ipcRenderer.on('hud:visibility', listener);

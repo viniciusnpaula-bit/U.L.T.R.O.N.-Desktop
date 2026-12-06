@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hmac
 import json
+import queue
 import re
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
@@ -35,6 +38,7 @@ _GET_ROUTES = {
     _PREFIX + "unlock",
     _PREFIX + "status",
     _PREFIX + "events",
+    _PREFIX + "stream",
     _PREFIX + "microphones",
     _PREFIX + "voz",
     _PREFIX + "cofre",
@@ -62,6 +66,18 @@ _GET_ROUTES = {
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+
+    def __init__(self, *args, **kwargs):
+        self._stream_stop = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    def shutdown(self):
+        self._stream_stop.set()
+        super().shutdown()
+
+    def server_close(self):
+        self._stream_stop.set()
+        super().server_close()
 
 
 # Porta preferida: o launcher (ULTRON.exe) usa esta porta para saber quando o painel
@@ -188,6 +204,79 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                 return False
             return numero is not None or bool(str(trecho or "").strip())
 
+        def _write_sse_frame(self, event_name: str, data: dict, event_id: int | str | None = None):
+            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            lines = []
+            if event_id is not None:
+                lines.append(f"id: {event_id}")
+            if event_name:
+                lines.append(f"event: {event_name}")
+            lines.append(f"data: {payload}")
+            chunk = ("\n".join(lines) + "\n\n").encode("utf-8")
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        def _handle_sse_stream(self):
+            subscribe_fn = getattr(runtime, "subscribe_stream", None)
+            unsubscribe_fn = getattr(runtime, "unsubscribe_stream", None)
+            if not callable(subscribe_fn) or not callable(unsubscribe_fn):
+                self._send(501, {"error": "stream_unavailable"})
+                return
+            self._drenar_corpo()
+            q = subscribe_fn()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+
+                snap = runtime.get_snapshot()
+                self._write_sse_frame("system_status", snap)
+                fullscreen = bool(snap.get("fullscreen_active"))
+                lifecycle_state = "hidden_fullscreen" if fullscreen else "compact"
+                self._write_sse_frame(
+                    "island:lifecycle",
+                    {
+                        "state": lifecycle_state,
+                        "fullscreen": fullscreen,
+                        "reason": "stream_init",
+                    },
+                )
+
+                is_stopping = getattr(runtime, "is_stopping", None)
+                stop_ev = getattr(runtime, "_stop", None)
+                last_write = time.monotonic()
+                while not self.server._stream_stop.is_set():
+                    if callable(is_stopping) and is_stopping():
+                        break
+                    if stop_ev is not None and getattr(stop_ev, "is_set", lambda: False)():
+                        break
+                    try:
+                        ev = q.get(timeout=0.5)
+                    except queue.Empty:
+                        now = time.monotonic()
+                        if (now - last_write) >= 15.0:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            last_write = now
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    self._write_sse_frame(
+                        str(ev.get("event") or "message"),
+                        ev.get("data") if isinstance(ev.get("data"), dict) else {},
+                        ev.get("id"),
+                    )
+                    last_write = time.monotonic()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                unsubscribe_fn(q)
+
         def do_GET(self):
             if not self._authorized():
                 return
@@ -240,6 +329,8 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                     self._send(200, runtime.get_snapshot())
                 elif path == _PREFIX + "events":
                     self._send(200, {"events": runtime.poll_events()})
+                elif path == _PREFIX + "stream":
+                    self._handle_sse_stream()
                 elif path == _PREFIX + "microphones":
                     self._send(200, runtime.list_microphones())
                 elif path == _PREFIX + "voz":
@@ -666,6 +757,31 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                     self._send(200, runtime.mobile_island_push(body))
                 elif path == _PREFIX + "mobile/md_sync":
                     self._send(200, runtime.mobile_md_sync(body))
+                elif path == _PREFIX + "island/visibility":
+                    allowed = {"visible", "expanded", "main_visible", "client_pid"}
+                    if set(body) - allowed or type(body.get("visible")) is not bool:
+                        self._send(400, {"error": "invalid_visibility_payload"})
+                        return
+                    if "expanded" in body and type(body["expanded"]) is not bool:
+                        self._send(400, {"error": "invalid_visibility_payload"})
+                        return
+                    if "main_visible" in body and type(body["main_visible"]) is not bool:
+                        self._send(400, {"error": "invalid_visibility_payload"})
+                        return
+                    if "client_pid" in body and (type(body["client_pid"]) is not int or body["client_pid"] <= 0):
+                        self._send(400, {"error": "invalid_visibility_payload"})
+                        return
+                    fn = getattr(runtime, "set_island_visibility", None)
+                    if callable(fn):
+                        res = fn(
+                            body["visible"],
+                            expanded=body.get("expanded", False),
+                            main_visible=body.get("main_visible"),
+                            client_pid=body.get("client_pid"),
+                        )
+                        self._send(200, res)
+                    else:
+                        self._send(200, {"visible": body["visible"], "fallback": True})
                 elif path == _PREFIX + "shutdown":
                     if body:
                         self._send(400, {"error": "empty_payload_required"})

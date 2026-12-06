@@ -15,6 +15,16 @@ const status = () => ({
   active_control: { ativo: false, acao: '', alvo: '' },
 });
 const fila = [];
+const pushListeners = new Set();
+function emitPreviewPush(event, data) {
+  if (pushListeners.size === 0) {
+    fila.push({ type: event, ...data });
+    return;
+  }
+  for (const cb of pushListeners) {
+    try { cb({ event, data }); } catch {}
+  }
+}
 const previewSkills = {
   skills: [
     { slug: 'rotina-matinal', nome: 'Rotina matinal', descricao: 'Resumo diário de agenda e clima.', quando: 'quando o usuário pedir resumo da manhã', estado: 'ativo' },
@@ -29,8 +39,8 @@ window.ultron = {
   events: async () => ({ events: fila.splice(0) }),
   command: async text => {
     const id = `op-${Math.random().toString(36).slice(2, 8)}`;
-    setTimeout(() => fila.push({
-      type: 'command_result', operation_id: id,
+    setTimeout(() => emitPreviewPush('command_result', {
+      operation_id: id,
       response: text.toLowerCase().includes('abr') ? 'Abrindo agora, senhor.' :
         'Às ordens. Registrei o comando e o núcleo respondeu no canal local.',
     }), 900);
@@ -279,6 +289,11 @@ window.ultron = {
     subscriptionId: opts?.subscriptionId || 'preview-sub-1',
     intervalMs: Number(opts?.intervalMs) || 1000,
   }),
+  setIslandVisibility: async () => ({ ok: true }),
+  onPushEvent: callback => {
+    pushListeners.add(callback);
+    return () => pushListeners.delete(callback);
+  },
 };
 /* modo ?chat: simula uma conversa de voz chegando, para ver o bat-papo */
 if (new URLSearchParams(location.search).has('chat')) {
@@ -290,7 +305,7 @@ if (new URLSearchParams(location.search).has('chat')) {
   ];
   /* mesma linha do tempo para todos, sem aleatoriedade */
   falas.forEach(([role, text], indice) => {
-    setTimeout(() => fila.push({ type: 'conversation_turn', role, text, source: 'voz', at: Date.now() / 1000 }), 900 + indice * 1600);
+    setTimeout(() => emitPreviewPush('conversation_turn', { role, text, source: 'voz', at: Date.now() / 1000 }), 900 + indice * 1600);
   });
 }
 if (verbose) {

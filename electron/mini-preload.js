@@ -7,6 +7,13 @@ contextBridge.exposeInMainWorld('ultron', Object.freeze({
     ipcRenderer.on('hud:snapshot', listener);
     return () => ipcRenderer.removeListener('hud:snapshot', listener);
   },
+  onIslandEvent: callback => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('island:event', listener);
+    return () => ipcRenderer.removeListener('island:event', listener);
+  },
+  setHitRects: rects => ipcRenderer.send('hud:hit-rects', rects),
+  setMousePassthrough: ignore => ipcRenderer.send('hud:mouse-passthrough', ignore !== false),
   returnToMain: () => ipcRenderer.invoke('hud:return'),
   setIslandExpanded: expanded => ipcRenderer.invoke('hud:expand', expanded === true),
   moveOrb: (dx, dy, commit) => ipcRenderer.invoke('hud:move', { dx, dy, commit: commit === true }),

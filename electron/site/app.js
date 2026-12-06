@@ -157,7 +157,6 @@ let modoNucleo = lerModoNucleo();
 const orb = criarOrbe($('orbCanvas'), { modo: modoNucleo, interativo: true });
 const campo = criarCampo($('field'));
 const orbMem = {};
-let orbTimer = null, orbBusy = false;
 orb.iniciar();
 campo.iniciar();
 let palcoAdaptativo = null;
@@ -184,15 +183,6 @@ function aplicarEstado(status) {
   $('stateHint').textContent = e.dica;
   $('chamber').dataset.state = e.rotulo.toLowerCase();
   if ($('orbState')) $('orbState').textContent = e.rotulo;
-}
-async function orbTick() {
-  if (orbBusy) return;
-  orbBusy = true;
-  try { aplicarEstado(await window.ultron.status()); } catch { aplicarEstado(null); } finally { orbBusy = false; }
-}
-function orbLoop(on) {
-  if (on && !orbTimer) { orbTimer = setInterval(orbTick, 220); orbTick(); }
-  if (!on) { clearInterval(orbTimer); orbTimer = null; }
 }
 
 /* ── tema ────────────────────────────────────────────────────────────────── */
@@ -296,6 +286,12 @@ function applyTheme(theme) {
   if (updateBtn && !updateUi?.busy) updateBtn.textContent = `atualizar ${cfg.shortDockLabel}`;
   const defaultVoiceOpt = $('voiceSelect')?.querySelector?.('option[value=""]');
   if (defaultVoiceOpt) defaultVoiceOpt.textContent = `voz padrão (${cfg.displayName})`;
+  const pairBtn = $('pairPhoneButton');
+  if (pairBtn) pairBtn.title = `Conectar o aplicativo ${cfg.displayName} do celular via QR Code`;
+  const pairAppName = $('mobilePairAppName');
+  if (pairAppName) pairAppName.textContent = cfg.displayName;
+  const pairQrImg = $('mobilePairQrImg');
+  if (pairQrImg?.setAttribute) pairQrImg.setAttribute('alt', `QR Code de pareamento de ${cfg.displayName}`);
   if (state.status) aplicarEstado(state.status);
   palcoAdaptativo?.setTheme(selected);
   aplicarVisibilidadeSintese();
@@ -1153,6 +1149,26 @@ function handleEvent(event) {
   }
   if (event.event === 'ULTRON_OFFLINE') connection(false);
   if (event.event === 'SYSTEM_STATUS') updateStatus(event.data || {});
+  if (event.event === 'ISLAND_LIFECYCLE') {
+    const fs = event.data?.fullscreen === true || event.data?.state === 'hidden_fullscreen';
+    if (typeof state.status.fullscreen_active !== 'boolean' || state.status.fullscreen_active !== fs) {
+      updateStatus({ fullscreen_active: fs });
+    }
+  }
+  if (event.event === 'ISLAND_SYSTEM_BADGES') {
+    const b = event.data || {};
+    const patch = {};
+    if (typeof b.mic_muted === 'boolean') patch.microphone_paused = b.mic_muted;
+    if (typeof b.mic_capturing === 'boolean') patch.microphone_capturing = b.mic_capturing;
+    if (Number.isFinite(b.mic_level)) patch.microphone_level = b.mic_level;
+    if (Number.isFinite(b.mic_threshold)) patch.microphone_threshold = b.mic_threshold;
+    if (typeof b.speaking === 'boolean') patch.speaking = b.speaking;
+    if (typeof b.fullscreen === 'boolean') patch.fullscreen_active = b.fullscreen;
+    if (typeof b.cpu_percent === 'number') patch.cpu_percent = b.cpu_percent;
+    if (typeof b.ram_percent === 'number') patch.ram_percent = b.ram_percent;
+    if (typeof b.disk_percent === 'number') patch.disk_percent = b.disk_percent;
+    if (Object.keys(patch).length) updateStatus(patch);
+  }
   if (event.event === 'NOTIFICATION') {
     const message = event.data.message || 'Notificação do núcleo.';
     const atividade = document.getElementById('activityText');
@@ -2847,7 +2863,10 @@ const clockTimer = setInterval(updateClock, 1000);
 let conversaTimer = 0;
 let statusFallbackTimer = 0;
 window.addEventListener('resize', () => { if (gavetaAberta) posicionarBarra(); });
-document.addEventListener('visibilitychange', () => orbLoop(!document.hidden));
+document.addEventListener('visibilitychange', () => {
+  window.ultron?.setIslandVisibility?.({ main_visible: !document.hidden })?.catch?.(() => {});
+  if (!document.hidden) aplicarEstado(state.status);
+});
 const warmupSfx = () => { sfxPlayer.warmup(); };
 window.addEventListener('pointerdown', warmupSfx, { once: true, passive: true });
 window.addEventListener('keydown', warmupSfx, { once: true, passive: true });
@@ -2897,7 +2916,7 @@ window.addEventListener('beforeunload', () => {
     }
   }
   // catch protegida pelo bloco externo; não quebra a inicialização
-  orbLoop(true);
+  aplicarEstado(state.status);
   carregarConversa();                       // falas que aconteceram antes do painel abrir
   window.ultron?.updateInfo?.().then(info => {
     mostrarVersao(info);

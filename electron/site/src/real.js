@@ -6,6 +6,8 @@ export class RealTransport {
     this.timer = null;
     this.polling = false;
     this.online = false;
+    this._unsubPush = null;
+    this.pushActive = false;
   }
 
   async connect({ poll = true } = {}) {
@@ -14,13 +16,108 @@ export class RealTransport {
       await this.bridge.health();
       this.online = true;
       this.onEvent({ event: 'ULTRON_ONLINE', data: {} });
+      if (typeof this.bridge.onPushEvent === 'function' && !this._unsubPush) {
+        this._unsubPush = this.bridge.onPushEvent(msg => this._handlePushMessage(msg));
+        this.pushActive = true;
+      }
       await this.poll();
-      if (poll && !this.timer) this.timer = setInterval(() => this.poll(), 750);
+      if (!this.pushActive && poll && !this.timer) {
+        this.timer = setInterval(() => this.poll(), 750);
+      }
     } catch (error) {
       this.disconnect();
       this.online = false;
       this.onEvent({ event: 'ULTRON_OFFLINE', data: {} });
       throw error;
+    }
+  }
+
+  _handlePushMessage(frame) {
+    if (!frame || typeof frame !== 'object') return;
+    const evName = String(frame.event || '').trim();
+    const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
+    if (evName === 'ULTRON_ONLINE') {
+      if (!this.online) {
+        this.online = true;
+        this.onEvent({ event: 'ULTRON_ONLINE', data: {} });
+      }
+      return;
+    }
+    if (evName === 'ULTRON_OFFLINE') {
+      if (this.online) {
+        this.online = false;
+        this.onEvent({ event: 'ULTRON_OFFLINE', data: {} });
+      }
+      return;
+    }
+    if (!this.online) {
+      this.online = true;
+      this.onEvent({ event: 'ULTRON_ONLINE', data: {} });
+    }
+    if (evName === 'system_status') {
+      this.onEvent({ event: 'SYSTEM_STATUS', data });
+      return;
+    }
+    const islandMap = {
+      'island:lifecycle': 'ISLAND_LIFECYCLE',
+      'island:ai_stream': 'ISLAND_AI_STREAM',
+      'island:media_live': 'ISLAND_MEDIA_LIVE',
+      'island:shelf_drop': 'ISLAND_SHELF_DROP',
+      'island:notices': 'ISLAND_NOTICES',
+      'island:system_badges': 'ISLAND_SYSTEM_BADGES',
+      'island:live_activity': 'ISLAND_LIVE_ACTIVITY',
+    };
+    if (Object.hasOwn(islandMap, evName)) {
+      this.onEvent({ event: islandMap[evName], data });
+      return;
+    }
+    this._mapBackendEvent({ type: evName, ...data });
+  }
+
+  _mapBackendEvent(event) {
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'command_result') {
+      const data = { response: event.response };
+      if (typeof event.workflow_id === 'string') data.workflow_id = event.workflow_id;
+      this.onEvent({ event: 'COMMAND_RESULT', request_id: event.operation_id, data });
+    } else if (event.type === 'notification') {
+      this.onEvent({ event: 'NOTIFICATION', data: { message: event.message } });
+    } else if (event.type === 'conversation_turn') {
+      // bat-papo de voz: fala reconhecida ou resposta do núcleo
+      this.onEvent({
+        event: 'CONVERSATION_TURN',
+        data: { role: event.role, text: event.text, source: event.source, at: event.at },
+      });
+    } else if (event.type === 'speech_confirm') {
+      this.onEvent({ event: 'SPEECH_CONFIRM', data: event });
+    } else if (event.type === 'confirmation_request') {
+      this.onEvent({
+        event: 'CONFIRMATION_REQUIRED',
+        request_id: event.request_id,
+        data: { message: event.message, risk: event.risk, requires_pin: event.requires_pin },
+      });
+    } else if (event.type === 'session_locked') {
+      this.onEvent({ event: 'SESSION_LOCKED', data: { motivo: event.motivo } });
+    } else if (event.type === 'palco_show') {
+      this.onEvent({ event: 'PALCO_SHOW', data: event.palco || null });
+    } else if (event.type === 'palco_hide') {
+      this.onEvent({ event: 'PALCO_HIDE', data: {} });
+    } else if (event.type === 'task_update') {
+      this.onEvent({ event: 'TASK_UPDATE', data: event.tarefa || null });
+    } else if (event.type === 'control_active') {
+      this.onEvent({ event: 'CONTROL_ACTIVE', data: event.control || null });
+    } else if (event.type === 'synthesis_event') {
+      this.onEvent({ event: 'SYNTHESIS_EVENT', data: event });
+    } else if (event.type === 'synthesis_state') {
+      this.onEvent({ event: 'SYNTHESIS_STATE', data: event });
+    } else if (event.type === 'telemetry_sample') {
+      this.onEvent({ event: 'TELEMETRY_SAMPLE', data: event.sample || event.data || event });
+    } else if (event.type === 'sfx_event') {
+      this.onEvent({ event: 'SFX_EVENT', data: event });
+    } else if (event.type === 'wake_detected') {
+      this.onEvent({ event: 'WAKE_DETECTED', data: event });
+    } else if (event.type === 'speech_end') {
+      this.onEvent({ event: 'SPEECH_END', data: event });
     }
   }
 
@@ -33,44 +130,7 @@ export class RealTransport {
       this.online = true;
       this.onEvent({ event: 'SYSTEM_STATUS', data: status });
       for (const event of result.events || []) {
-        if (event.type === 'command_result') {
-          const data = { response: event.response };
-          if (typeof event.workflow_id === 'string') data.workflow_id = event.workflow_id;
-          this.onEvent({ event: 'COMMAND_RESULT', request_id: event.operation_id, data });
-        } else if (event.type === 'notification') {
-          this.onEvent({ event: 'NOTIFICATION', data: { message: event.message } });
-        } else if (event.type === 'conversation_turn') {
-          // bat-papo de voz: fala reconhecida ou resposta do núcleo
-          this.onEvent({ event: 'CONVERSATION_TURN', data: { role: event.role, text: event.text,
-            source: event.source, at: event.at } });
-        } else if (event.type === 'speech_confirm') {
-          this.onEvent({ event: 'SPEECH_CONFIRM', data: event });
-        } else if (event.type === 'confirmation_request') {
-          this.onEvent({ event: 'CONFIRMATION_REQUIRED', request_id: event.request_id,
-            data: { message: event.message, risk: event.risk, requires_pin: event.requires_pin } });
-        } else if (event.type === 'session_locked') {
-          this.onEvent({ event: 'SESSION_LOCKED', data: { motivo: event.motivo } });
-        } else if (event.type === 'palco_show') {
-          this.onEvent({ event: 'PALCO_SHOW', data: event.palco || null });
-        } else if (event.type === 'palco_hide') {
-          this.onEvent({ event: 'PALCO_HIDE', data: {} });
-        } else if (event.type === 'task_update') {
-          this.onEvent({ event: 'TASK_UPDATE', data: event.tarefa || null });
-        } else if (event.type === 'control_active') {
-          this.onEvent({ event: 'CONTROL_ACTIVE', data: event.control || null });
-        } else if (event.type === 'synthesis_event') {
-          this.onEvent({ event: 'SYNTHESIS_EVENT', data: event });
-        } else if (event.type === 'synthesis_state') {
-          this.onEvent({ event: 'SYNTHESIS_STATE', data: event });
-        } else if (event.type === 'telemetry_sample') {
-          this.onEvent({ event: 'TELEMETRY_SAMPLE', data: event.sample || event.data || event });
-        } else if (event.type === 'sfx_event') {
-          this.onEvent({ event: 'SFX_EVENT', data: event });
-        } else if (event.type === 'wake_detected') {
-          this.onEvent({ event: 'WAKE_DETECTED', data: event });
-        } else if (event.type === 'speech_end') {
-          this.onEvent({ event: 'SPEECH_END', data: event });
-        }
+        this._mapBackendEvent(event);
       }
     } catch {
       if (this.online) this.onEvent({ event: 'ULTRON_OFFLINE', data: {} });
@@ -130,6 +190,11 @@ export class RealTransport {
   }
 
   disconnect() {
+    if (typeof this._unsubPush === 'function') {
+      this._unsubPush();
+      this._unsubPush = null;
+    }
+    this.pushActive = false;
     clearInterval(this.timer);
     this.timer = null;
   }

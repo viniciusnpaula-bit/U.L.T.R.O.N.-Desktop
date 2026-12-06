@@ -339,3 +339,39 @@ test('ciclo de vida e limpeza de estado em app.js, orb.js e main.js', async () =
   assert.match(orb, /destruir\(\)\s*\{[\s\S]*observador\.disconnect\(\)/);
   assert.match(main, /miniWindow\.on\('closed'[\s\S]*!quitting && !mainWindow\.isVisible\(\)\) mainWindow\.close\(\)/);
 });
+
+test('RealTransport em modo push não cria setInterval e mapeia eventos da ilha', async () => {
+  const { bridge } = makeBridge();
+  let pushCb = null;
+  let unsubscribed = false;
+  bridge.onPushEvent = cb => {
+    pushCb = cb;
+    return () => { unsubscribed = true; pushCb = null; };
+  };
+  const events = [];
+  const transport = new RealTransport({ bridge, onEvent: ev => events.push(ev) });
+  await transport.connect({ poll: true });
+  assert.equal(transport.pushActive, true);
+  assert.equal(transport.timer, null);
+  assert.equal(typeof pushCb, 'function');
+
+  pushCb({ event: 'island:lifecycle', data: { state: 'hidden_fullscreen', fullscreen: true } });
+  pushCb({ event: 'island:system_badges', data: { mic_muted: true, cpu_percent: 33 } });
+  pushCb({ event: 'system_status', data: { core_running: true, api_running: true } });
+
+  assert.ok(events.some(e => e.event === 'ISLAND_LIFECYCLE' && e.data.fullscreen === true));
+  assert.ok(events.some(e => e.event === 'ISLAND_SYSTEM_BADGES' && e.data.mic_muted === true));
+  assert.ok(events.some(e => e.event === 'SYSTEM_STATUS' && e.data.api_running === true));
+
+  transport.disconnect();
+  assert.equal(unsubscribed, true);
+  assert.equal(transport.pushActive, false);
+});
+
+test('app.js removeu o polling de 220ms (orbTick)', async () => {
+  const site = new URL('../', import.meta.url);
+  const app = await readFile(fileURLToPath(new URL('app.js', site)), 'utf8');
+  assert.doesNotMatch(app, /setInterval\s*\(\s*orbTick\s*,\s*220\s*\)/);
+  assert.match(app, /ISLAND_SYSTEM_BADGES/);
+  assert.match(app, /ISLAND_LIFECYCLE/);
+});

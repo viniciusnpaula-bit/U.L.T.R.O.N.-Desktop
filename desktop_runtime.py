@@ -33,6 +33,44 @@ _CLASSES_DESKTOP = frozenset({
 })
 
 
+_DISK_USAGE_TTL_S = 10.0
+_CHILD_PID_CACHE: dict[int, tuple[float, bool]] = {}
+_CHILD_PID_LOCK = threading.Lock()
+
+
+def _eh_processo_filho_ultron(pid: int) -> bool:
+    """Retorna True se o PID pertencer ao próprio processo ou a um descendente direto/indireto."""
+    if not pid or pid <= 0:
+        return False
+    meu_pid = os.getpid()
+    if pid == meu_pid:
+        return True
+    agora = time.monotonic()
+    with _CHILD_PID_LOCK:
+        cached = _CHILD_PID_CACHE.get(pid)
+        if cached is not None and (agora - cached[0]) < 15.0:
+            return cached[1]
+    eh_filho = False
+    try:
+        import psutil
+        proc = psutil.Process(pid)
+        for _ in range(4):
+            ppid = proc.ppid()
+            if not ppid or ppid <= 0:
+                break
+            if ppid == meu_pid:
+                eh_filho = True
+                break
+            proc = psutil.Process(ppid)
+    except Exception:
+        eh_filho = False
+    with _CHILD_PID_LOCK:
+        if len(_CHILD_PID_CACHE) > 256:
+            _CHILD_PID_CACHE.clear()
+        _CHILD_PID_CACHE[pid] = (agora, eh_filho)
+    return eh_filho
+
+
 def _avaliar_tela_cheia(
     *,
     visible: bool,
@@ -46,13 +84,15 @@ def _avaliar_tela_cheia(
     has_caption: bool = False,
     zoomed: bool = False,
     d3d_fullscreen: bool = False,
+    own_process: bool = False,
+    quns_state: int = 0,
 ) -> bool:
     """Decide se uma janela em primeiro plano ocupa tela cheia real (nunca desktop/minimizada/maximizada comum)."""
-    if not visible or iconic or cloaked:
+    if own_process or not visible or iconic or cloaked:
         return False
     if class_name in _CLASSES_DESKTOP or str(title or "").upper().startswith("U.L.T.R.O.N."):
         return False
-    if d3d_fullscreen:
+    if d3d_fullscreen or quns_state in (3, 4):
         return True
     left, top, right, bottom = rect
     mon_left, mon_top, mon_right, mon_bottom = monitor_rect
@@ -66,20 +106,42 @@ def _avaliar_tela_cheia(
         return False
     if has_caption and zoomed:
         return False
+    if quns_state == 2:
+        return True
     return True
 
 
-def _janela_tela_cheia_ativa() -> bool:
+def _janela_tela_cheia_ativa(own_pids: set[int] | frozenset[int] | None = None) -> bool:
     """Detecta se há um jogo ou aplicativo em tela cheia real no Windows."""
     if sys.platform != "win32":
         return False
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
         return False
+
+    pid_val = wintypes.DWORD(0)
+    try:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+    except Exception:
+        pass
+    fg_pid = int(pid_val.value or 0)
+    own_process = bool(
+        fg_pid and (
+            fg_pid == os.getpid()
+            or (own_pids and fg_pid in own_pids)
+            or _eh_processo_filho_ultron(fg_pid)
+        )
+    )
+    if own_process:
+        return False
+
     visible = bool(user32.IsWindowVisible(hwnd))
     iconic = bool(user32.IsIconic(hwnd))
     if not visible or iconic:
@@ -87,7 +149,6 @@ def _janela_tela_cheia_ativa() -> bool:
 
     cloaked = False
     try:
-        dwmapi = ctypes.windll.dwmapi
         cloaked_val = ctypes.c_uint(0)
         hr = dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked_val), ctypes.sizeof(cloaked_val))
         if hr == 0 and cloaked_val.value != 0:
@@ -113,7 +174,6 @@ def _janela_tela_cheia_ativa() -> bool:
     rect = _RECT()
     got_rect = False
     try:
-        dwmapi = ctypes.windll.dwmapi
         if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0:
             got_rect = True
     except Exception:
@@ -133,13 +193,15 @@ def _janela_tela_cheia_ativa() -> bool:
     has_caption = bool((style & 0x00C00000) == 0x00C00000)
     zoomed = bool(user32.IsZoomed(hwnd))
 
+    quns_state = 0
     d3d_fullscreen = False
     try:
-        shell32 = ctypes.windll.shell32
         notif_state = ctypes.c_int(0)
         if shell32.SHQueryUserNotificationState(ctypes.byref(notif_state)) == 0:
-            d3d_fullscreen = notif_state.value == 3
+            quns_state = int(notif_state.value)
+            d3d_fullscreen = quns_state in (3, 4)
     except Exception:
+        quns_state = 0
         d3d_fullscreen = False
 
     mon = info.rcMonitor
@@ -156,7 +218,59 @@ def _janela_tela_cheia_ativa() -> bool:
         has_caption=has_caption,
         zoomed=zoomed,
         d3d_fullscreen=d3d_fullscreen,
+        own_process=own_process,
+        quns_state=quns_state,
     )
+
+
+class IslandEventBus:
+    """Barramento Pub/Sub thread-safe para distribuição SSE em 127.0.0.1."""
+
+    def __init__(self, max_queue_size: int = 256):
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[dict]] = set()
+        self._seq = 0
+        self._max_queue_size = max(16, int(max_queue_size))
+
+    def subscribe(self) -> queue.Queue[dict]:
+        q: queue.Queue[dict] = queue.Queue(maxsize=self._max_queue_size)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict] | None) -> None:
+        if q is None:
+            return
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+    def publish(self, event_type: str, data: dict | None = None) -> dict:
+        with self._lock:
+            self._seq += 1
+            envelope = {
+                "id": self._seq,
+                "event": str(event_type),
+                "data": dict(data) if isinstance(data, dict) else {},
+                "ts": time.time(),
+            }
+            targets = list(self._subscribers)
+        for q in targets:
+            try:
+                q.put_nowait(envelope)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(envelope)
+                except queue.Full:
+                    pass
+        return envelope
 
 
 class DesktopRuntime:
@@ -219,6 +333,118 @@ class DesktopRuntime:
         self._mobile_thread: threading.Thread | None = None
         self._mobile_api_running = False
         self._mobile_api_url: str | None = None
+        self._event_bus = IslandEventBus()
+        self._own_pids: set[int] = {os.getpid()}
+        self._own_pids_lock = threading.Lock()
+        self._disk_usage_cache: tuple[float, float] | None = None
+        self._disk_usage_lock = threading.Lock()
+        self._island_visibility_lock = threading.Lock()
+        self._island_visible = False
+        self._island_expanded = False
+        self._main_visible = True
+        self._island_thread: threading.Thread | None = None
+        self._last_fullscreen_state: bool | None = None
+        self._last_status_pushed: dict | None = None
+        self._last_badges_pushed: dict | None = None
+        self._last_telemetry_push_ts: float = 0.0
+
+    def _emit_event(self, event: dict, *, legacy: bool = True) -> None:
+        if not isinstance(event, dict):
+            return
+        if legacy and hasattr(self, "_events"):
+            self._events.put(event)
+        ev_type = str(event.get("type") or "").strip()
+        bus = getattr(self, "_event_bus", None)
+        if ev_type and bus is not None:
+            payload = {k: v for k, v in event.items() if k != "type"}
+            bus.publish(ev_type, payload)
+
+    def subscribe_stream(self) -> queue.Queue[dict]:
+        return self._event_bus.subscribe()
+
+    def unsubscribe_stream(self, q: queue.Queue[dict] | None) -> None:
+        self._event_bus.unsubscribe(q)
+
+    def is_stopping(self) -> bool:
+        return bool(self._stop.is_set() or self._shutdown_requested)
+
+    def register_client_pid(self, pid: int | None) -> None:
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            with self._own_pids_lock:
+                self._own_pids.add(pid)
+
+    def _snapshot_own_pids(self) -> frozenset[int]:
+        lock = getattr(self, "_own_pids_lock", None)
+        own = getattr(self, "_own_pids", None)
+        if lock is None or own is None:
+            return frozenset({os.getpid()})
+        with lock:
+            return frozenset(own)
+
+    def _lifecycle_state_name(self, fullscreen: bool, visible: bool, expanded: bool) -> str:
+        if fullscreen:
+            return "hidden_fullscreen"
+        if expanded:
+            return "expanded"
+        if visible:
+            return "compact"
+        return "collapsed"
+
+    def set_island_visibility(
+        self,
+        visible: bool,
+        expanded: bool = False,
+        main_visible: bool | None = None,
+        client_pid: int | None = None,
+    ) -> dict:
+        if client_pid is not None:
+            self.register_client_pid(client_pid)
+        with self._island_visibility_lock:
+            self._island_visible = bool(visible)
+            self._island_expanded = bool(expanded)
+            if main_visible is not None:
+                self._main_visible = bool(main_visible)
+            cur_visible = self._island_visible
+            cur_expanded = self._island_expanded
+            cur_main = self._main_visible
+            fullscreen = bool(self._last_fullscreen_state)
+        telemetry_active = bool((cur_main or cur_visible) and not fullscreen)
+        state_name = self._lifecycle_state_name(fullscreen, cur_visible, cur_expanded)
+        self._event_bus.publish(
+            "island:lifecycle",
+            {
+                "state": state_name,
+                "fullscreen": fullscreen,
+                "visible": cur_visible,
+                "expanded": cur_expanded,
+                "main_visible": cur_main,
+                "reason": "visibility_update",
+            },
+        )
+        return {
+            "visible": cur_visible,
+            "expanded": cur_expanded,
+            "main_visible": cur_main,
+            "fullscreen": fullscreen,
+            "telemetry_active": telemetry_active,
+        }
+
+    def _cached_disk_percent(self, psutil_mod) -> float | None:
+        agora = time.monotonic()
+        lock = getattr(self, "_disk_usage_lock", None)
+        if lock is not None:
+            with lock:
+                cache = getattr(self, "_disk_usage_cache", None)
+                if cache is not None and (agora - cache[0]) < _DISK_USAGE_TTL_S:
+                    return cache[1]
+        try:
+            pct = float(psutil_mod.disk_usage(os.path.abspath(os.sep)).percent)
+        except Exception:
+            return None
+        if lock is not None:
+            with lock:
+                self._disk_usage_cache = (agora, pct)
+        return pct
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -230,12 +456,17 @@ class DesktopRuntime:
             self._cerebro = importlib.import_module("cerebro")
             try:
                 import unlocks_state
-                unlocks_state.set_event_callback(lambda ev: self._events.put(ev))
+                unlocks_state.set_event_callback(lambda ev: self._emit_event(ev))
             except Exception:
                 pass
             try:
                 import ferramentas_apps
                 ferramentas_apps.aquecer_catalogo_background()
+            except Exception:
+                pass
+            try:
+                import midia_windows
+                midia_windows.iniciar_monitor()
             except Exception:
                 pass
             self._main.pausado.clear()
@@ -293,6 +524,9 @@ class DesktopRuntime:
             self._command_thread.start()
             self._started = True
             self._error = None
+            self._island_thread = threading.Thread(
+                target=self._island_monitor_loop, name="ultron-desktop-island-bus", daemon=True)
+            self._island_thread.start()
             if self._inatividade_limite() > 0:
                 self._session_thread = threading.Thread(
                     target=self._session_monitor, name="ultron-desktop-sessao", daemon=True)
@@ -370,7 +604,7 @@ class DesktopRuntime:
             return False
         sessao.bloquear()
         self._log_seg("lock", "ALLOW", "inactivity_timeout")
-        self._events.put({"type": "session_locked", "motivo": "inatividade"})
+        self._emit_event({"type": "session_locked", "motivo": "inatividade"})
         return True
 
     def _session_monitor(self) -> None:
@@ -435,7 +669,7 @@ class DesktopRuntime:
             "at": time.time(),
         }
         if emitir:
-            self._events.put(turno)
+            self._emit_event(turno)
         with self._turns_lock:
             self._turns.append({key: turno[key] for key in ("role", "text", "source", "at")})
             if len(self._turns) > self.MAX_TURNOS:
@@ -466,10 +700,10 @@ class DesktopRuntime:
         return salvo
 
     def _on_task_update(self, tarefa: dict) -> None:
-        self._events.put({"type": "task_update", "tarefa": dict(tarefa)})
+        self._emit_event({"type": "task_update", "tarefa": dict(tarefa)})
 
     def _on_control_update(self, controle: dict) -> None:
-        self._events.put({"type": "control_active", "control": dict(controle)})
+        self._emit_event({"type": "control_active", "control": dict(controle)})
 
     def tarefas_listar(self) -> dict:
         import tarefas_longas
@@ -651,9 +885,9 @@ class DesktopRuntime:
             return unlocks_state.carregar()
         if dados.get("konami_fusion") is True:
             res = unlocks_state.processar_fusao_visao(emitir_evento=False)
-            self._events.put({"type": "synthesis_event", **res})
+            self._emit_event({"type": "synthesis_event", **res})
             if res.get("unlocked"):
-                self._events.put({
+                self._emit_event({
                     "type": "synthesis_state",
                     "state": res["state"],
                     "newly_unlocked": res.get("newly_unlocked", []),
@@ -661,13 +895,13 @@ class DesktopRuntime:
             return res
         if isinstance(dados.get("sync"), dict):
             res = unlocks_state.merge_unlocks_or(dados["sync"])
-            self._events.put({"type": "synthesis_state", "state": res["state"], "newly_unlocked": res["newly_unlocked"]})
+            self._emit_event({"type": "synthesis_state", "state": res["state"], "newly_unlocked": res["newly_unlocked"]})
             return res["state"]
         unlock_target = dados.get("unlock")
         if isinstance(unlock_target, str) and unlock_target.strip():
             ativar = dados.get("activate", True) is not False
             estado = unlocks_state.desbloquear(unlock_target, ativar=ativar)
-            self._events.put({"type": "synthesis_state", "state": estado, "newly_unlocked": [unlock_target.strip().lower()]})
+            self._emit_event({"type": "synthesis_state", "state": estado, "newly_unlocked": [unlock_target.strip().lower()]})
             return estado
         active = dados.get("activeProfile")
         if isinstance(active, str) and active.strip():
@@ -677,7 +911,7 @@ class DesktopRuntime:
                 personalidade.salvar({"perfil": estado["activeProfile"]})
             except Exception:
                 pass
-            self._events.put({"type": "synthesis_state", "state": estado})
+            self._emit_event({"type": "synthesis_state", "state": estado})
             return estado
         return unlocks_state.carregar()
 
@@ -686,9 +920,9 @@ class DesktopRuntime:
         res = unlocks_state.processar_provocacao(texto, emitir_evento=False)
         if res is None:
             return {"handled": False, "state": unlocks_state.carregar()}
-        self._events.put({"type": "synthesis_event", **res})
+        self._emit_event({"type": "synthesis_event", **res})
         if res.get("stage") == 3:
-            self._events.put({"type": "synthesis_state", "state": res["state"], "newly_unlocked": ["jarvis"]})
+            self._emit_event({"type": "synthesis_state", "state": res["state"], "newly_unlocked": ["jarvis"]})
         return res
 
     def personalidade_restaurar(self) -> dict:
@@ -734,7 +968,7 @@ class DesktopRuntime:
                     "pedido": {"risco": "MEDIO"}, "requires_pin": False, "pin": None}
         with self._pending_lock:
             self._pending[request_id] = pendente
-        self._events.put({
+        self._emit_event({
             "type": "speech_confirm",
             "request_id": request_id,
             "fala": str(fala)[:300],
@@ -862,13 +1096,14 @@ class DesktopRuntime:
             deadline = time.monotonic() + 4.0
             while ouvido is not None and ouvido.capturando.is_set() and time.monotonic() < deadline:
                 time.sleep(0.01)
-            for thread in (self._voice_thread, self._command_thread, self._session_thread):
+            for thread in (self._voice_thread, self._command_thread, self._session_thread, self._island_thread):
                 if thread is not None and thread is not threading.current_thread():
-                    thread.join(timeout=4.5)
+                    thread.join(timeout=2.5 if thread is self._island_thread else 4.5)
             if speech_thread is not None and speech_thread is not threading.current_thread():
                 speech_thread.join(timeout=1.5)
             self._speech_thread = None
             self._session_thread = None
+            self._island_thread = None
             if self._vigilancia_disco is not None:
                 try:
                     self._vigilancia_disco.parar()
@@ -882,6 +1117,11 @@ class DesktopRuntime:
                     pass
                 self._vigilancia_processos = None
             self.stop_mobile_server()
+            try:
+                import midia_windows
+                midia_windows.parar_monitor()
+            except Exception:
+                pass
             self._api_running = False
             self._started = False
             notifiers = getattr(self._cerebro, "NOTIFICADORES", None)
@@ -1028,6 +1268,11 @@ class DesktopRuntime:
         resultado = mobile_pairing.revogar(device_id)
         if not resultado.get("configured"):
             self.stop_mobile_server()
+            try:
+                import midia_windows
+                midia_windows.parar_monitor()
+            except Exception:
+                pass
         resultado["mobile_server_running"] = bool(self._mobile_api_running)
         self._log_seg("mobile_pairing_revoke", "ALLOW", "user_requested")
         return resultado
@@ -1405,7 +1650,7 @@ class DesktopRuntime:
             self._log_seg("autostart", "ALLOW", "disabled")
         return {"autostart_installed": bool(autostart_mod.is_installed())}
 
-    def get_snapshot(self) -> dict:
+    def get_snapshot(self, *, include_telemetry: bool = True) -> dict:
         autostart = False
         try:
             autostart = importlib.import_module("desktop_autostart").is_installed()
@@ -1413,19 +1658,20 @@ class DesktopRuntime:
             autostart = False
         fullscreen = False
         try:
-            fullscreen = _janela_tela_cheia_ativa()
+            fullscreen = _janela_tela_cheia_ativa(own_pids=self._snapshot_own_pids())
         except Exception:
             fullscreen = False
         metrics = {}
-        try:
-            psutil = importlib.import_module("psutil")
-            metrics = {
-                "cpu_percent": psutil.cpu_percent(interval=None),
-                "ram_percent": psutil.virtual_memory().percent,
-                "disk_percent": psutil.disk_usage(os.path.abspath(os.sep)).percent,
-            }
-        except Exception:
-            pass
+        if include_telemetry:
+            try:
+                psutil = importlib.import_module("psutil")
+                metrics = {
+                    "cpu_percent": psutil.cpu_percent(interval=None),
+                    "ram_percent": psutil.virtual_memory().percent,
+                    "disk_percent": self._cached_disk_percent(psutil),
+                }
+            except Exception:
+                pass
         palco_atual = None
         try:
             import palco
@@ -1473,12 +1719,35 @@ class DesktopRuntime:
             mobile_conn["last_event"] = snap.get("last_event")
         except Exception:
             pass
+        midia_atual = {}
+        try:
+            import midia_windows
+            midia_atual = midia_windows.estado_atual()
+        except Exception:
+            midia_atual = {}
+        awaiting_reply = False
+        main_mod = getattr(self, "_main", None)
+        try:
+            if main_mod is not None and callable(getattr(main_mod, "aguardando_resposta_ativa", None)):
+                awaiting_reply = bool(main_mod.aguardando_resposta_ativa())
+        except Exception:
+            awaiting_reply = False
         return {
             **metrics,
             "core_running": bool(self._started and not self._stop.is_set()),
             "api_running": self._api_running,
             "microphone_paused": bool(self._main is not None and self._main.pausado.is_set()),
             "speaking": bool(getattr(sys.modules.get("voz"), "falando", None) and sys.modules["voz"].falando.is_set()),
+            "awaiting_reply": awaiting_reply,
+            "spotify_track": str(midia_atual.get("title") or ""),
+            "spotify_artist": str(midia_atual.get("artist") or ""),
+            "spotify_playing": bool(midia_atual.get("playing")),
+            "media_title": str(midia_atual.get("title") or ""),
+            "media_artist": str(midia_atual.get("artist") or ""),
+            "media_album": str(midia_atual.get("album") or ""),
+            "media_cover": str(midia_atual.get("cover_data_url") or ""),
+            "media_app": str(midia_atual.get("app") or ""),
+            "media_session": midia_atual or None,
             "microphone_state": self._voice_state,
             "microphone_error": self._microphone_error,
             "microphone_capturing": bool(self._ouvido is not None and self._ouvido.capturando.is_set()),
@@ -1517,8 +1786,87 @@ class DesktopRuntime:
             except Exception:
                 rotulo = "Assistente"
             full_text = f"Notificação de {rotulo}."
-        self._events.put({"type": "notification", "message": full_text[:1000]})
+        self._emit_event({"type": "notification", "message": full_text[:1000]})
         self._agendar_fala(full_text[:4000], notificacao=True)
+
+    def _island_monitor_tick(self, agora: float | None = None) -> None:
+        now = time.monotonic() if agora is None else float(agora)
+        if self._event_bus.subscriber_count() == 0:
+            return
+        try:
+            import palco
+            for ev in palco.eventos():
+                self._emit_event(ev, legacy=False)
+        except Exception:
+            pass
+
+        with self._island_visibility_lock:
+            visible = self._island_visible
+            expanded = self._island_expanded
+            main_visible = self._main_visible
+
+        try:
+            fullscreen = _janela_tela_cheia_ativa(own_pids=self._snapshot_own_pids())
+        except Exception:
+            fullscreen = False
+
+        if self._last_fullscreen_state != fullscreen:
+            self._last_fullscreen_state = fullscreen
+            state_name = self._lifecycle_state_name(fullscreen, visible, expanded)
+            self._event_bus.publish(
+                "island:lifecycle",
+                {
+                    "state": state_name,
+                    "fullscreen": fullscreen,
+                    "visible": visible,
+                    "expanded": expanded,
+                    "main_visible": main_visible,
+                    "reason": "fullscreen_change",
+                },
+            )
+
+        telemetry_active = bool((main_visible or visible) and not fullscreen)
+        emit_telemetry = telemetry_active and ((now - self._last_telemetry_push_ts) >= 1.0)
+        snap = self.get_snapshot(include_telemetry=emit_telemetry)
+        if emit_telemetry:
+            self._last_telemetry_push_ts = now
+        elif self._last_status_pushed:
+            for k in ("cpu_percent", "ram_percent", "disk_percent"):
+                if k in self._last_status_pushed and k not in snap:
+                    snap[k] = self._last_status_pushed[k]
+
+        if snap != self._last_status_pushed:
+            self._last_status_pushed = dict(snap)
+            self._event_bus.publish("system_status", snap)
+
+        badges = {
+            "mic_muted": bool(snap.get("microphone_paused")),
+            "mic_capturing": bool(snap.get("microphone_capturing")),
+            "mic_level": int(snap.get("microphone_level") or 0),
+            "mic_threshold": int(snap.get("microphone_threshold") or 0),
+            "speaking": bool(snap.get("speaking")),
+            "fullscreen": fullscreen,
+            "telemetry_active": telemetry_active,
+        }
+        if emit_telemetry:
+            badges["cpu_percent"] = snap.get("cpu_percent")
+            badges["ram_percent"] = snap.get("ram_percent")
+            badges["disk_percent"] = snap.get("disk_percent")
+        elif self._last_badges_pushed:
+            for k in ("cpu_percent", "ram_percent", "disk_percent"):
+                if k in self._last_badges_pushed:
+                    badges[k] = self._last_badges_pushed[k]
+
+        if badges != self._last_badges_pushed:
+            self._last_badges_pushed = dict(badges)
+            self._event_bus.publish("island:system_badges", badges)
+
+    def _island_monitor_loop(self) -> None:
+        while not self._stop.wait(0.5):
+            try:
+                self._island_monitor_tick()
+            except Exception:
+                pass
 
     def poll_events(self) -> list[dict]:
         events = []
@@ -1563,7 +1911,7 @@ class DesktopRuntime:
         }
         with self._pending_lock:
             self._pending[request_id] = pending
-        self._events.put({
+        self._emit_event({
             "type": "confirmation_request",
             "request_id": request_id,
             "message": str(message)[:1000],
@@ -1714,6 +2062,14 @@ class DesktopRuntime:
             try:
                 self._falar_resposta(texto)
             finally:
+                main_mod = getattr(self, "_main", None)
+                if not notificacao and main_mod is not None:
+                    estender = getattr(main_mod, "estender_janela_seguimento", None)
+                    if callable(estender):
+                        try:
+                            estender(texto)
+                        except Exception:
+                            pass
                 if notificacao:
                     with self._speech_lock:
                         self._speaking_notification = None
@@ -1833,11 +2189,19 @@ class DesktopRuntime:
                       "response": response}
             if workflow_id is not None:
                 evento["workflow_id"] = workflow_id
-            self._events.put(evento)
+            self._emit_event(evento)
             if workflow_id is not None:
                 with self._workflow_lock:
                     if self._workflow_pending.get(workflow_id) == operation_id:
                         self._workflow_pending.pop(workflow_id, None)
+            main_mod = getattr(self, "_main", None)
+            if main_mod is not None:
+                estender = getattr(main_mod, "estender_janela_seguimento", None)
+                if callable(estender):
+                    try:
+                        estender(response)
+                    except Exception:
+                        pass
             if not falou_no_stream:
                 self._agendar_fala(response)
 
