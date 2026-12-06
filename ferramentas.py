@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import webbrowser
@@ -67,8 +68,274 @@ def ferramenta(descricao, risco=BAIXO, params=None, classificar=None):
     return deco
 
 
-def schemas():
-    return [f["schema"] for f in FERRAMENTAS.values()]
+def schemas(nomes=None):
+    if nomes is None:
+        return [f["schema"] for f in FERRAMENTAS.values()]
+    selecionados = []
+    vistos = set()
+    for nome in nomes:
+        if nome in FERRAMENTAS and nome not in vistos:
+            vistos.add(nome)
+            selecionados.append(FERRAMENTAS[nome]["schema"])
+    return selecionados
+
+
+DOMINIOS_FERRAMENTAS: dict[str, tuple[str, ...]] = {
+    "web_info": (
+        "clima", "noticias", "pesquisar_web", "youtube", "abrir_site", "navegar",
+        "ler_pagina", "ler_elementos_pagina", "clicar_pagina", "preencher_campo",
+        "enviar_formulario", "print_pagina", "fechar_navegador", "mostrar_na_interface",
+    ),
+    "sistema_apps": (
+        "abrir_programa", "fechar_aplicativo", "minimizar_janelas", "listar_jogos",
+        "info_sistema", "info_hardware", "bloquear_tela", "executar_comando",
+        "desligar_pc", "reiniciar_pc", "cancelar_desligamento", "alternar_modo_escuro",
+        "ejetar_usb_ocioso", "permutacao_do_fone",
+    ),
+    "midia_audio": (
+        "ajustar_volume", "ajustar_volume_app", "listar_volumes_apps", "controlar_midia",
+        "spotify_tocar", "spotify_buscar", "spotify_estado",
+        "spotify_listar_playlists", "spotify_adicionar_playlist",
+    ),
+    "janelas_ui_visao": (
+        "digitar_texto", "pressionar_tecla", "clicar", "ver_tela", "ler_texto_tela",
+        "localizar_na_tela", "clicar_em_texto", "rolar_tela", "ajustar_zoom",
+        "ajustar_brilho", "webcam_foto", "detectar_objetos", "detectar_gestos_mao",
+        "controlar_mouse_com_gesto",
+    ),
+    "arquivos": (
+        "listar_pasta", "ler_arquivo", "criar_arquivo", "criar_pasta", "mover_arquivo",
+        "procurar_arquivo", "apagar_arquivo", "desfazer", "prever_organizacao",
+        "organizar_arquivos", "compactar_arquivos", "descompactar_arquivo",
+    ),
+    "manutencao_disco": (
+        "organizar_pdf_downloads", "extrair_e_limpar_instalador", "limpar_duplicados",
+        "limpar_disco", "converter_imagens", "arquivar_projetos_antigos",
+        "executar_backup_incremental", "arquivar_capturas_desktop",
+        "corrigir_permissoes_pasta", "configurar_bloco1",
+    ),
+    "obsidian_memoria": (
+        "obsidian_buscar", "obsidian_ler", "obsidian_notas", "obsidian_tarefas",
+        "obsidian_status", "obsidian_criar", "obsidian_anexar", "obsidian_diario",
+        "obsidian_okf_status", "lembrar_fato", "esquecer_fato",
+    ),
+    "agenda_lembretes": (
+        "criar_lembrete", "cancelar_lembrete", "listar_lembretes", "criar_evento",
+        "listar_agenda", "cancelar_evento", "briefing_matinal",
+    ),
+    "otimizacao_pc": (
+        "suspender_abas_navegador", "encerrar_apps_travados", "controlar_plano_energia",
+        "otimizar_cpu_jogos_reunioes", "verificar_protecao_termica",
+        "gerenciar_inicializacao_sistema", "otimizar_prioridade_janela",
+        "purgar_memoria_ram", "ajustar_brilho_e_cor_tela",
+        "desconectar_bluetooth_inativo", "configurar_bloco2",
+    ),
+    "automacao_fluxos": (
+        "executar_fluxo", "listar_fluxos", "criar_fluxo", "remover_fluxo",
+        "agendar_fluxo", "usar_skill", "listar_skills", "criar_skill", "descartar_skill",
+    ),
+    "dev_tarefas": (
+        "delegar_tarefa", "listar_tarefas", "consultar_tarefa", "cancelar_tarefa",
+        "rodar_codigo", "criar_site", "preparar_worktree_dev",
+        "create_mini_app", "resumo_telemetria_ia",
+    ),
+    "mobile_bridge": (
+        "celular_status", "celular_consultar", "celular_controlar", "celular_acao_sensivel",
+    ),
+}
+
+_FALLBACK_AMBIGUO = (
+    "pesquisar_web",
+    "abrir_programa",
+    "mostrar_na_interface",
+    "lembrar_fato",
+    "obsidian_buscar",
+    "criar_lembrete",
+)
+
+_PADROES_DOMINIO: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("web_info", re.compile(
+        r"\b(?:clima|previsao|tempo|chover|chuva|temperatura|noticia|noticias|"
+        r"pesquise|pesquisar|busque|buscar|google|youtube|video|videos|site|url|link|"
+        r"pagina|navegue|navegar|palco|mostre|mostrar|exibir|exiba|assista|assistir|"
+        r"preencher|formulario|receita)\b"
+    )),
+    ("sistema_apps", re.compile(
+        r"\b(?:abra|abre|abrir|inicie|iniciar|feche|fecha|fechar|encerre|encerrar|"
+        r"programa|aplicativo|app|apps|jogo|jogos|steam|epic|rocket\s+league|"
+        r"discord|chrome|edge|navegador|spotify|calculadora|word|excel|vscode|code|"
+        r"minimize|minimizar|janela|janelas|sistema|hardware|cpu|ram|disco|"
+        r"bloqueie|bloquear|desligue|desligar|reinicie|reiniciar|modo\s+escuro|"
+        r"tema\s+(?:escuro|claro)|usb|pendrive|fone|headset|permutacao|comando|"
+        r"ping|ipconfig|tasklist)\b"
+    )),
+    ("midia_audio", re.compile(
+        r"\b(?:volume|som|audio|mutar|mudo|desmutar|silenciar|silencie|"
+        r"musica|musicas|faixa|playlist|tocar|toque|pause|pausar|retomar|"
+        r"proxima|anterior|spotify)\b"
+    )),
+    ("janelas_ui_visao", re.compile(
+        r"\b(?:digite|digitar|tecla|teclas|atalho|clique|clicar|tela|print|captura|"
+        r"screenshot|ocr|rolar|role|scroll|zoom|brilho|webcam|camera|foto|gesto|gestos|mouse)\b"
+    )),
+    ("arquivos", re.compile(
+        r"\b(?:arquivo|arquivos|pasta|pastas|diretorio|downloads|desktop|documentos|"
+        r"crie|criar|leia|ler|mova|mover|procure|procurar|apague|apagar|delete|deletar|"
+        r"zip|compactar|descompactar|extrair|organizar|organize|prever|desfazer|desfaca)\b"
+    )),
+    ("manutencao_disco", re.compile(
+        r"\b(?:pdf|pdfs|duplicado|duplicados|limpar\s+disco|temporarios|cache|"
+        r"backup|incremental|converter\s+imagen|instalador|instaladores|"
+        r"permissoes|permissao|bloco\s*1|capturas\s+desktop)\b"
+    )),
+    ("obsidian_memoria", re.compile(
+        r"\b(?:nota|notas|obsidian|vault|diario|lembrar|lembre|lembre-se|esqueca|"
+        r"esquecer|memoria|anotar|anote|preferencia|preferencias|fato|fatos|okf)\b"
+    )),
+    ("agenda_lembretes", re.compile(
+        r"\b(?:lembrete|lembretes|avise|avisar|alarme|timer|daqui\s+a|daqui|"
+        r"agenda|evento|eventos|compromisso|compromissos|reuniao|reunioes|briefing)\b"
+    )),
+    ("otimizacao_pc", re.compile(
+        r"\b(?:travado|travados|travando|congelado|congelando|energia|plano\s+de\s+energia|"
+        r"alto\s+desempenho|economia\s+de\s+energia|equilibrado|"
+        r"termico|termica|aquecimento|esquentando|inicializacao|inicializar|"
+        r"prioridade|purgar|bluetooth|abas|otimizar|bloco\s*2)\b"
+    )),
+    ("automacao_fluxos", re.compile(
+        r"\b(?:fluxo|fluxos|rotina|rotinas|automacao|automacoes|skill|skills|habilidade|habilidades)\b"
+    )),
+    ("dev_tarefas", re.compile(
+        r"\b(?:delegar|delegue|subagente|subagentes|tarefa|tarefas|"
+        r"codigo|python|script|rodar|execute\s+codigo|criar\s+site|mini[\s-]?app|"
+        r"worktree|modo\s+dev|telemetria)\b"
+    )),
+    ("mobile_bridge", re.compile(
+        r"\b(?:celular|telefone|smartphone|lanterna|bateria\s+do\s+celular|"
+        r"whatsapp|sms|notificacao|notificacoes|ligar\s+para|ligacao|chamada|android)\b"
+    )),
+)
+
+_RE_CONTINUACAO = re.compile(
+    r"\b(?:mais|menos|de\s+novo|novamente|fecha|feche|abre|abra|ele|ela|isso|agora|"
+    r"outro|outra|aumenta|aumente|diminui|diminua|abaixa|abaixe|sobe|suba|"
+    r"para|pare|continua|continue|cancela|cancele|proximo|proxima|anterior|sim|ok)\b"
+)
+_RE_ACAO_GENERICA = re.compile(
+    r"^(?:ei|oi|ola|hey)?[\s,]*(?:ultron|jarvis|visao|vision)?[\s,]*"
+    r"(?:abra|abre|abrir|feche|fecha|fechar|crie|cria|criar|salve|salva|salvar|"
+    r"lembre|mostre|mostra|busque|busque|procure|execute|rode|apague|mova|"
+    r"configure|ajuste|coloque|mande|envie|verifique|liste|organize|faça|faca)\b"
+)
+
+_JANELA_CONTINUIDADE_S = 30.0
+_DOMINIO_LOCK = threading.Lock()
+_ULTIMO_DOMINIO: dict = {"dominios": [], "ts": 0.0}
+
+
+def resetar_ultimo_dominio() -> None:
+    """Limpa a memória curta de domínio do roteador (útil em testes)."""
+    with _DOMINIO_LOCK:
+        _ULTIMO_DOMINIO["dominios"] = []
+        _ULTIMO_DOMINIO["ts"] = 0.0
+
+
+def _normalizar_triagem(texto: str) -> str:
+    bruto = unicodedata.normalize("NFKD", str(texto or ""))
+    sem_acento = "".join(c for c in bruto if unicodedata.category(c) != "Mn")
+    limpo = re.sub(r"[^a-zA-Z0-9\s_-]+", " ", sem_acento).lower()
+    return re.sub(r"\s+", " ", limpo).strip()
+
+
+def _relevancia_ferramenta(nome_tool: str, tokens_texto: set[str]) -> int:
+    partes = {p for p in nome_tool.split("_") if len(p) >= 3}
+    return len(partes & tokens_texto)
+
+
+def _intercalar_ferramentas(dominios: list[str], norm: str, teto: int) -> list[str]:
+    if teto <= 0:
+        return []
+    tokens_texto = set(norm.split())
+    filas: list[list[str]] = []
+    for dom in dominios:
+        itens = list(DOMINIOS_FERRAMENTAS.get(dom, ()))
+        itens.sort(key=lambda nome: -_relevancia_ferramenta(nome, tokens_texto))
+        filas.append(itens)
+
+    escolhidos: list[str] = []
+    vistos: set[str] = set()
+    idx = 0
+    while len(escolhidos) < teto:
+        adicionou = False
+        for fila in filas:
+            if idx < len(fila):
+                nome = fila[idx]
+                if nome not in vistos and nome in FERRAMENTAS:
+                    vistos.add(nome)
+                    escolhidos.append(nome)
+                    if len(escolhidos) >= teto:
+                        break
+                adicionou = True
+        if not adicionou:
+            break
+        idx += 1
+    return escolhidos
+
+
+def rotear_ferramentas(
+    texto: str,
+    *,
+    teto: int = 15,
+    agora: float | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Seleciona um subconjunto enxuto de schemas (0 para conversa pura, <= teto para ação)."""
+    norm = _normalizar_triagem(texto)
+    if not norm:
+        return [], []
+    ts_atual = float(time.monotonic() if agora is None else agora)
+
+    scores: list[tuple[int, str]] = []
+    for dom, padrao in _PADROES_DOMINIO:
+        hits = padrao.findall(norm)
+        if not hits:
+            continue
+        # Temperatura do PC vs. clima: só ativa otimizacao_pc se mencionar hardware/pc/cpu/gpu
+        if dom == "web_info" and "temperatura" in hits and len(hits) == 1:
+            if re.search(r"\b(?:pc|computador|notebook|cpu|gpu|processador|hardware)\b", norm):
+                continue
+        scores.append((len(hits), dom))
+
+    if scores:
+        # Regra especial para "temperatura do pc/cpu/gpu" casar otimizacao_pc mesmo sem outras keywords
+        if any(dom == "sistema_apps" for _, dom in scores) and "temperatura" in norm:
+            if not any(dom == "otimizacao_pc" for _, dom in scores):
+                scores.append((1, "otimizacao_pc"))
+        scores.sort(key=lambda par: (-par[0], par[1]))
+        dominios = [dom for _, dom in scores]
+        with _DOMINIO_LOCK:
+            _ULTIMO_DOMINIO["dominios"] = list(dominios)
+            _ULTIMO_DOMINIO["ts"] = ts_atual
+        nomes = _intercalar_ferramentas(dominios, norm, teto)
+        return schemas(nomes), dominios
+
+    # Sem match direto: verifica follow-up curto dentro da janela de ~30s
+    palavras = norm.split()
+    eh_curto = len(norm) <= 45 or len(palavras) <= 6
+    if eh_curto and _RE_CONTINUACAO.search(norm):
+        with _DOMINIO_LOCK:
+            ult_dom = list(_ULTIMO_DOMINIO.get("dominios") or ())
+            ult_ts = float(_ULTIMO_DOMINIO.get("ts") or 0.0)
+            if ult_dom and (ts_atual - ult_ts) <= _JANELA_CONTINUIDADE_S:
+                _ULTIMO_DOMINIO["ts"] = ts_atual
+                nomes = _intercalar_ferramentas(ult_dom, norm, teto)
+                return schemas(nomes), ult_dom
+
+    # Pedido de ação genérico ambíguo: fallback mínimo de 6 ferramentas
+    if _RE_ACAO_GENERICA.search(norm) and "?" not in str(texto or ""):
+        return schemas(_FALLBACK_AMBIGUO), ["fallback"]
+
+    # Conversa pura: 0 schemas (chamador deve omitir `tools` e `tool_choice`)
+    return [], []
 
 
 def executar(nome, args, confirmar, origem="desconhecida"):

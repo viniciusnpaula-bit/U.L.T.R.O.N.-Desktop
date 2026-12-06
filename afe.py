@@ -16,6 +16,7 @@ from scipy import signal as _scipy_signal
 
 import afe_dsp
 import afe_modelos
+import latencia
 
 SAMPLE_RATE = 16000
 BLOCO_AMOSTRAS = 512  # 32 ms a 16 kHz (alinhado ao Silero VAD v5)
@@ -145,7 +146,7 @@ class AudioFrontEnd:
         self._barge_in_fala_ativa = False
         self._blocos_fala_barge_in = 0
         self._ultimo_pcm_barge_in: bytes | None = None
-        self._silencio_cfg_s = 1.3
+        self._silencio_cfg_s = 0.6
         self._max_seg_cfg_s = 15.0
         self._ultimo_barge_in_ts = 0.0
         self._ultimo_barge_in_tipo: str | None = None
@@ -591,6 +592,7 @@ class AudioFrontEnd:
             self._blocos_fala.append(bloco)
             self._blocos_silencio += 1
             if self._blocos_silencio >= blocos_silencio_fim:
+                latencia.marcar("t_fim_fala", turno=latencia.iniciar_turno("voz"))
                 comando_direto = bool(self._wake_no_enunciado and self._blocos_apos_wake >= 2)
                 self._finalizar_enunciado(self._wake_no_enunciado, comando_direto)
                 return
@@ -677,12 +679,12 @@ class AudioFrontEnd:
     def aguardar_enunciado(
         self,
         espera: float = 60.0,
-        silencio_fim: float = 1.3,
+        silencio_fim: float = 0.6,
         max_seg: float = 15.0,
         exigir_wake: bool = True,
         curto: bool = False,
     ) -> dict:
-        self._silencio_cfg_s = 0.65 if curto else float(silencio_fim)
+        self._silencio_cfg_s = 0.45 if curto else float(silencio_fim)
         self._max_seg_cfg_s = 5.0 if curto else float(max_seg)
         prazo = time.monotonic() + float(espera)
 

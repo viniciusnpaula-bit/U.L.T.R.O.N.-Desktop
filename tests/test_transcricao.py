@@ -112,7 +112,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_silencio_puro_nao_gasta_requisicao(self):
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post") as post:
+                patch.object(transcricao._sessao, "post") as post:
             r = transcricao.transcrever(b"\x00\x00" * 1600)
         self.assertIsNone(r["texto"])
         self.assertEqual(r["motivo"], "sem_fala")
@@ -124,7 +124,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_sem_chave_nao_chama_api(self):
         with patch.dict(config.CHAVES, {"groq": ""}), \
-                patch.object(transcricao.requests, "post") as post:
+                patch.object(transcricao._sessao, "post") as post:
             r = transcricao.transcrever(self.pcm)
         self.assertIsNone(r["texto"])
         self.assertEqual(r["erro"], "sem_chave")
@@ -132,7 +132,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_devolve_texto_confianca_e_wav(self):
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post",
+                patch.object(transcricao._sessao, "post",
                              return_value=RespostaFalsa(corpo=corpo_ok())) as post:
             r = transcricao.transcrever(self.pcm, 16000)
         self.assertEqual(r["texto"], "Ei, ULTRON, abrir o Chrome!")
@@ -156,7 +156,7 @@ class TranscreverTests(unittest.TestCase):
             RespostaFalsa(corpo=corpo_ok()),
         ]
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post",
+                patch.object(transcricao._sessao, "post",
                              side_effect=respostas) as post, \
                 patch.object(transcricao.time, "sleep"):
             r = transcricao.transcrever(self.pcm)
@@ -165,7 +165,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_401_nao_retenta(self):
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post",
+                patch.object(transcricao._sessao, "post",
                              return_value=RespostaFalsa(status=401,
                                                         corpo={"error": "bad_key"})) as post:
             r = transcricao.transcrever(self.pcm)
@@ -175,7 +175,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_disjuntor_abre_apos_duas_falhas(self):
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post",
+                patch.object(transcricao._sessao, "post",
                              return_value=RespostaFalsa(status=401,
                                                         corpo={"error": "bad_key"})) as post:
             transcricao.transcrever(self.pcm)
@@ -186,7 +186,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_texto_vazio_vira_sem_fala(self):
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post",
+                patch.object(transcricao._sessao, "post",
                              return_value=RespostaFalsa(corpo=corpo_ok(texto=""))):
             r = transcricao.transcrever(self.pcm)
         self.assertIsNone(r["texto"])
@@ -194,7 +194,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_no_speech_alto_descarta_texto(self):
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post",
+                patch.object(transcricao._sessao, "post",
                              return_value=RespostaFalsa(
                                  corpo=corpo_ok(texto="texto inventado", sem_fala=0.95))):
             r = transcricao.transcrever(self.pcm)
@@ -203,7 +203,7 @@ class TranscreverTests(unittest.TestCase):
 
     def test_confianca_extrema_nao_vira_comando(self):
         with patch.dict(config.CHAVES, {"groq": "gsk_teste"}), \
-                patch.object(transcricao.requests, "post",
+                patch.object(transcricao._sessao, "post",
                              return_value=RespostaFalsa(
                                  corpo=corpo_ok(texto="Aplicativos de Aplicativos",
                                                 avg=-1.25))):

@@ -389,7 +389,7 @@ try:
     LIMIAR_VOZ_FATOR = min(1.0, max(0.1, float(_env("LIMIAR_VOZ_FATOR", "0.35") or 0.35)))
 except ValueError:
     LIMIAR_VOZ_FATOR = 0.35
-SILENCIO_FIM = max(0.1, _num_env("SILENCIO_FIM", 1.3))   # segundos de silêncio que encerram sua fala
+SILENCIO_FIM = max(0.1, _num_env("SILENCIO_FIM", 0.6))   # segundos de silêncio que encerram sua fala
 AFE_ATIVO = (_env("AFE_ATIVO", "1") or "1").lower() not in (
     "0", "nao", "não", "false", "off")
 _voz_modo_raw = (_env("VOZ_MODO", "auto") or "auto").lower()
@@ -402,12 +402,12 @@ REASONING = _env("REASONING_EFFORT", "low").lower()        # "low" = IA mais rá
 # Retry das chamadas de IA: tentativas por provedor, backoff exponencial com
 # jitter e um teto de tempo total por provedor (o Ultron responde por voz).
 
-IA_TENTATIVAS = max(1, _num_env("IA_TENTATIVAS", 4, int))
+IA_TENTATIVAS = max(1, _num_env("IA_TENTATIVAS", 2, int))
 IA_BACKOFF_BASE = max(0.0, _num_env("IA_BACKOFF_BASE", 1.0))
 IA_BACKOFF_TETO = max(0.0, _num_env("IA_BACKOFF_TETO", 16.0))
 IA_BACKOFF_JITTER = min(1.0, max(0.0, _num_env("IA_BACKOFF_JITTER", 0.5)))
-IA_TEMPO_MAX_PROVEDOR = max(1.0, _num_env("IA_TEMPO_MAX_PROVEDOR", 45.0))
-IA_TEMPO_MAX_TOTAL = max(1.0, _num_env("IA_TEMPO_MAX_TOTAL", 60.0))
+IA_TEMPO_MAX_PROVEDOR = max(1.0, _num_env("IA_TEMPO_MAX_PROVEDOR", 15.0))
+IA_TEMPO_MAX_TOTAL = max(1.0, _num_env("IA_TEMPO_MAX_TOTAL", 28.0))
 # Quantas mensagens do histórico entram em cada resposta (menos = resposta mais rápida).
 try:
     HISTORICO_MSGS = max(2, int(_env("HISTORICO_MSGS", "12") or 12))

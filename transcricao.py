@@ -18,6 +18,7 @@ import wave
 from array import array
 
 import requests
+from requests.adapters import HTTPAdapter
 
 import config
 
@@ -43,6 +44,9 @@ LIMITE_ENERGIA = 50.0
 _trava = threading.Lock()
 _falhas = 0
 _aberto_ate = 0.0
+_sessao = requests.Session()
+_sessao.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4))
+_sessao.mount("http://", HTTPAdapter(pool_connections=4, pool_maxsize=4))
 
 
 def reiniciar_disjuntor() -> None:
@@ -171,7 +175,7 @@ def _post(arquivos, dados, chave_api):
     """Uma nova tentativa só em 429/5xx; 401/403 não melhoram repetindo."""
     resposta = None
     for tentativa in range(2):
-        resposta = requests.post(
+        resposta = _sessao.post(
             URL,
             headers={"Authorization": f"Bearer {chave_api}"},
             files=arquivos,

@@ -88,7 +88,7 @@ class VozNuvemTests(unittest.TestCase):
             alvo = Path(pasta) / "a.mp3"
             with patch.object(config, "VOZ_NUVEM_CHAVE", "chave"), \
                  patch.object(config, "VOZ_NUVEM_ID", "voz-1"), \
-                 patch("requests.post") as post, _edge_falso():
+                 patch.object(voz._sessao_nuvem, "post") as post, _edge_falso():
                 post.return_value.content = b""
                 asyncio.run(voz._sintetizar("olá", alvo))
             self.assertEqual(alvo.read_bytes(), b"edge")
@@ -99,7 +99,7 @@ class VozNuvemTests(unittest.TestCase):
             with patch.object(config, "VOZ_NUVEM_CHAVE", "chave"), \
                  patch.object(config, "VOZ_NUVEM_ID", "voz-1"), \
                  patch.object(config, "VOZ_NUVEM_MODELO", "s2.1-pro-free"), \
-                 patch("requests.post") as post:
+                 patch.object(voz._sessao_nuvem, "post") as post:
                 post.return_value.content = b"mp3"
                 voz._sintetizar_nuvem("olá", alvo)
 
@@ -119,7 +119,7 @@ class VozNuvemTests(unittest.TestCase):
                  patch.object(config, "VOZ_NUVEM_ID_ULTRON", "id-ultron"), \
                  patch.object(config, "VOZ_NUVEM_ID_JARVIS", "id-jarvis"), \
                  patch.object(config, "VOZ_NUVEM_ID_VISAO", "id-visao"), \
-                 patch("requests.post") as post:
+                 patch.object(voz._sessao_nuvem, "post") as post:
                 post.return_value.content = b"mp3"
                 for perfil, esperado in (
                     ("ultron", "id-ultron"),
@@ -140,7 +140,7 @@ class VozNuvemTests(unittest.TestCase):
             personalidade.salvar({"perfil": "jarvis"})
             with patch.object(config, "VOZ_NUVEM_CHAVE", "chave"), \
                  patch.object(config, "VOZ_NUVEM_ID", "voz-geral"), \
-                 patch("requests.post") as post:
+                 patch.object(voz._sessao_nuvem, "post") as post:
                 post.return_value.content = b"mp3"
                 voz._sintetizar_nuvem("teste", alvo)
                 self.assertEqual(post.call_args.kwargs["json"]["reference_id"], "voz-geral")

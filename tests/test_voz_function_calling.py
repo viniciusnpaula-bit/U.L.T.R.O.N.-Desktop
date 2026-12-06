@@ -207,7 +207,7 @@ class VozFunctionCallingTests(unittest.TestCase):
         return publicados
 
     # 1. Pergunta comum por voz sem ferramenta
-    def test_1_pergunta_comum_sem_ferramenta_passa_tools_e_faz_streaming(self):
+    def test_1_pergunta_comum_sem_ferramenta_omite_tools_e_faz_streaming(self):
         cliente = _ClienteSequencial([
             iter([
                 _chunk(content="[[registro:neutro]] A capital "),
@@ -224,8 +224,8 @@ class VozFunctionCallingTests(unittest.TestCase):
         self.assertEqual(len(cliente.requisicoes), 1)
         req = cliente.requisicoes[0]
         self.assertTrue(req["stream"])
-        self.assertEqual(req["tool_choice"], "auto")
-        self.assertEqual(req["tools"], ferramentas.schemas())
+        self.assertNotIn("tools", req)
+        self.assertNotIn("tool_choice", req)
 
         self.assertEqual(
             voz_mock.falas_streaming,

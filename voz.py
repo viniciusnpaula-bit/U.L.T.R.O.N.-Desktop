@@ -18,10 +18,13 @@ from pathlib import Path
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 import numpy as np
+import requests
+from requests.adapters import HTTPAdapter
 import sounddevice as sd
 import speech_recognition as sr
 
 import config
+import latencia
 import registro
 import seguranca
 from microphone_devices import resolve_input_device
@@ -201,6 +204,9 @@ def limpar(texto):
 
 
 _URL_VOZ_NUVEM = "https://api.fish.audio/v1/tts"
+_sessao_nuvem = requests.Session()
+_sessao_nuvem.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=4))
+_sessao_nuvem.mount("http://", HTTPAdapter(pool_connections=4, pool_maxsize=4))
 PERFIS_VOZ_NUVEM = ("ultron", "jarvis", "visao")
 _ATTR_VOZ_NUVEM_PERFIL = {
     "ultron": "VOZ_NUVEM_ID_ULTRON",
@@ -237,17 +243,16 @@ def id_voz_nuvem_ativo(perfil: str | None = None) -> str:
 
 def _sintetizar_nuvem(texto, arquivo):
     """Voz clonada no Fish Audio. Levanta exceção para o chamador cair no Edge."""
-    import requests
     reference_id = id_voz_nuvem_ativo()
     if not reference_id:
         raise ValueError("ID de voz na nuvem não configurado")
-    resposta = requests.post(
+    resposta = _sessao_nuvem.post(
         _URL_VOZ_NUVEM,
         headers={"Authorization": f"Bearer {config.VOZ_NUVEM_CHAVE}",
                  "Content-Type": "application/json",
                  "model": config.VOZ_NUVEM_MODELO},
         json={"text": texto, "reference_id": reference_id, "format": "mp3"},
-        timeout=15,
+        timeout=(3.0, 8.0),
     )
     resposta.raise_for_status()
     if not resposta.content:
@@ -258,7 +263,7 @@ def _sintetizar_nuvem(texto, arquivo):
 async def _sintetizar(texto, arquivo, emocao=registro.NEUTRO):
     if config.VOZ_NUVEM_CHAVE and id_voz_nuvem_ativo():
         try:
-            _sintetizar_nuvem(texto, arquivo)
+            await asyncio.to_thread(_sintetizar_nuvem, texto, arquivo)
             return
         except Exception as e:
             seguranca.log.warning(f"Voz clonada na nuvem falhou ({type(e).__name__}); usando Edge TTS.")
@@ -473,6 +478,7 @@ def falar_partes(partes, eco=0.3):
         _parar.clear()
         _interrompido.clear()
         t0 = time.perf_counter()
+        turno_tts = latencia.atual()
         base = os.path.join(tempfile.gettempdir(), f"ultron_{os.getpid()}_{uuid.uuid4().hex[:6]}")
         fila, parou = queue.Queue(maxsize=4), threading.Event()
         completo = []
@@ -545,6 +551,8 @@ def falar_partes(partes, eco=0.3):
                     break
                 if primeira:
                     seguranca.log.info(f"[tempo] 1º áudio {time.perf_counter() - t0:.1f}s")
+                    latencia.marcar("t_primeiro_audio", turno=turno_tts)
+                    latencia.finalizar_e_logar(turno_tts)
                     primeira = False
                     falando.set()
                 _tocar(arq)
@@ -616,6 +624,7 @@ def falar(texto, eco=0.5, emocao=registro.NEUTRO):
         _parar.clear()
         _interrompido.clear()
         t0 = time.perf_counter()
+        turno_tts = latencia.atual()
         frases = _frases(texto)
         base = os.path.join(tempfile.gettempdir(), f"ultron_{os.getpid()}_{uuid.uuid4().hex[:6]}")
         fila, parou = queue.Queue(), threading.Event()
@@ -651,6 +660,8 @@ def falar(texto, eco=0.5, emocao=registro.NEUTRO):
                     break
                 if primeira:
                     seguranca.log.info(f"[tempo] 1º áudio {time.perf_counter() - t0:.1f}s")
+                    latencia.marcar("t_primeiro_audio", turno=turno_tts)
+                    latencia.finalizar_e_logar(turno_tts)
                     primeira = False
                     falando.set()
                 _tocar(arq)
@@ -1107,7 +1118,7 @@ class Ouvido:
 
     def _gravar(self, espera, max_seg=15, silencio=None, min_voz=3, fator=1.0, gatilho=None):
         """Captura áudio. Com `gatilho` (Event), grava SÓ enquanto ele estiver ligado."""
-        silencio = getattr(config, "SILENCIO_FIM", 0.9) if silencio is None else silencio
+        silencio = getattr(config, "SILENCIO_FIM", 0.6) if silencio is None else silencio
         if self.pausado is not None and self.pausado.is_set():
             return None
         bloco = int(self.FS * 0.1)
@@ -1152,6 +1163,7 @@ class Ouvido:
                         quadros.append(dados)
                         sil += 0.1
                         if sil >= silencio:
+                            latencia.marcar("t_fim_fala", turno=latencia.iniciar_turno("voz"))
                             break
                     else:
                         pre.append(dados)
@@ -1208,7 +1220,7 @@ class Ouvido:
         """Usa o AudioFrontEnd contínuo quando ativo; caso contrário, cai para _gravar."""
         afe = getattr(self, "afe", None)
         if afe is not None and not getattr(self, "_forcar_gravar_legado", False):
-            silencio = getattr(config, "SILENCIO_FIM", 1.3)
+            silencio = getattr(config, "SILENCIO_FIM", 0.6)
             res = afe.aguardar_enunciado(
                 espera=espera,
                 silencio_fim=silencio,
@@ -1248,6 +1260,7 @@ class Ouvido:
             nativo = self._tentar_nativo(pcm)
             nativo_tentado = True
             if nativo:
+                latencia.marcar("t_fim_stt")
                 return _com_meta({"texto": nativo, "alternativas": [nativo], "erro": None,
                                   "confianca": None})
         remoto = self._tentar_remoto(pcm)
@@ -1257,6 +1270,7 @@ class Ouvido:
                 # Silêncio confirmado pela Groq: nada para o Google acrescentar.
                 return _com_meta({"texto": None, "alternativas": [], "erro": None,
                                   "confianca": remoto.get("confianca")})
+            latencia.marcar("t_fim_stt")
             return _com_meta({"texto": texto,
                               "alternativas": remoto.get("alternativas") or [texto],
                               "erro": None,
@@ -1271,6 +1285,8 @@ class Ouvido:
                     if frase and frase not in alternativas:
                         alternativas.append(frase)
             self.ultimo_erro = None
+            if alternativas:
+                latencia.marcar("t_fim_stt")
             return _com_meta({"texto": alternativas[0] if alternativas else None,
                               "alternativas": alternativas[:3], "erro": None, "confianca": None})
         except sr.UnknownValueError:
@@ -1304,6 +1320,7 @@ class Ouvido:
             texto = remoto.get("texto")
             if not texto:
                 return None
+            latencia.marcar("t_fim_stt")
             return [texto] if curto else texto
         audio = sr.AudioData(pcm, self.FS, 2)
         t0 = time.perf_counter()
@@ -1312,9 +1329,13 @@ class Ouvido:
                 r = self.rec.recognize_google(audio, language="pt-BR", show_all=True)
                 alts = [a.get("transcript", "") for a in r.get("alternative", [])] if isinstance(r, dict) else []
                 self.ultimo_erro = None
+                if alts:
+                    latencia.marcar("t_fim_stt")
                 return alts or None
             texto = self.rec.recognize_google(audio, language="pt-BR")
             self.ultimo_erro = None
+            if texto:
+                latencia.marcar("t_fim_stt")
             seguranca.log.info(f"[tempo] reconhecimento de voz {time.perf_counter() - t0:.1f}s")
             return texto
         except sr.UnknownValueError:

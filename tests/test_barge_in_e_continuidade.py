@@ -21,7 +21,7 @@ class ConfigDefaultsTests(unittest.TestCase):
             os.environ.pop("JANELA_SEGUIMENTO", None)
             os.environ.pop("AFE_ATIVO", None)
             importlib.reload(config)
-            self.assertAlmostEqual(config.SILENCIO_FIM, 1.3)
+            self.assertAlmostEqual(config.SILENCIO_FIM, 0.6)
             self.assertAlmostEqual(config.JANELA_SEGUIMENTO, 15.0)
             self.assertTrue(config.AFE_ATIVO)
 
