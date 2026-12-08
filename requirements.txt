@@ -29,3 +29,9 @@ winrt-Windows.Security.Credentials.UI>=4!10.0.28000.2705,<5!0; sys_platform == "
 audioop-lts>=0.2.1,<1; python_version >= "3.13"
 standard-aifc>=3.13.0,<3.14; python_version >= "3.13"
 standard-chunk>=3.13.0,<3.14; python_version >= "3.13"
+comtypes>=1.4.8,<2; sys_platform == "win32"
+websockets>=14.1,<17
+pypdf>=5.0,<7
+pillow-heif>=0.20,<2
+pytesseract>=0.3.13,<1
+playwright>=1.50,<2

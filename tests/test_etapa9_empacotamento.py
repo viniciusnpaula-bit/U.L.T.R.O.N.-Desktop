@@ -31,39 +31,14 @@ class TestEtapa9Empacotamento(unittest.TestCase):
             "site/src/real.js",
             "site/src/skills.js",
             "site/src/unlock.js",
+            "site/src/onboarding.js",
             "assets/ULTRON.ico",
         ]
         for expected in expected_files:
             self.assertIn(expected, files, f"Arquivo obrigatório ausente em build.files: {expected}")
 
-    def test_ultron_setup_required_files_includes_core_architecture(self):
-        """Valida se o instalador console verifica a presença de todos os módulos vitais."""
-        from installer import ultron_setup
-
-        required = set(ultron_setup.REQUIRED_FILES)
-        core_modules = {
-            "desktop.py",
-            "desktop_api.py",
-            "desktop_runtime.py",
-            "cerebro.py",
-            "ferramentas.py",
-            "seguranca.py",
-            "agendador.py",
-            "fluxos.py",
-            "skills.py",
-            "memoria.py",
-            "cofre.py",
-            "bandeja.py",
-            "requirements.txt",
-            "electron/package.json",
-            "electron/main.js",
-            "electron/site/app.js",
-        }
-        missing = core_modules - required
-        self.assertFalse(missing, f"installer/ultron_setup.py não verifica os módulos essenciais: {missing}")
-
-    def test_build_zip_excludes_sensitive_and_development_artifacts(self):
-        """Valida se build_zip não empacota arquivos de ambiente, logs, bancos ou locks."""
+    def test_build_setup_canonical_staging_excludes_sensitive_and_dev_artifacts(self):
+        """Valida se o staging canônico e o ZIP portátil não vazam .env, bancos, logs ou testes."""
         import importlib.util
         builder_path = ROOT / "tools" / "build_setup.py"
         spec = importlib.util.spec_from_file_location("build_setup_module", builder_path)
@@ -71,25 +46,38 @@ class TestEtapa9Empacotamento(unittest.TestCase):
         spec.loader.exec_module(builder)
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            zip_out = Path(tmpdir) / "test_dist.zip"
-            fake_env = ROOT / ".env"
-            fake_created = not fake_env.exists()
-            if fake_created:
-                fake_env.write_text("SENSITIVE_KEY=supersecret123\n", encoding="utf-8")
+            tmp = Path(tmpdir)
+            fake_launcher = tmp / "ULTRON.exe"
+            fake_launcher.write_bytes(b"MZ")
+            fake_rt = tmp / "rt"
+            fake_rt.mkdir()
+            (fake_rt / "python.exe").write_bytes(b"MZ")
+            (fake_rt / "RUNTIME_INFO.json").write_text(json.dumps({"python_version": "3.14.10"}), encoding="utf-8")
+            fake_el = tmp / "el"
+            (fake_el / "resources").mkdir(parents=True)
+            (fake_el / "U.L.T.R.O.N. Desktop.exe").write_bytes(b"MZ")
+            (fake_el / "resources" / "app.asar").write_bytes(b"asar")
+
+            old_stage, old_dist = builder.STAGE_APP, builder.DIST
+            builder.STAGE_APP = tmp / "stage" / "app"
+            builder.DIST = tmp / "dist"
             try:
-                archive = builder.build_zip(zip_out)
+                stage = builder.stage_canonical_app(fake_launcher, fake_rt, fake_el)
+                archive = builder.build_portable_zip(stage)
                 self.assertTrue(archive.is_file())
                 with zipfile.ZipFile(archive) as z:
                     names = z.namelist()
+                    self.assertIn(".portable", names)
+                    self.assertIn("RELEASE_MANIFEST.json", names)
                     for name in names:
                         self.assertFalse(name == ".env" or name.endswith("/.env"), f".env vazou no pacote: {name}")
-                        self.assertFalse(name.endswith((".db", ".sqlite", ".sqlite3")), f"Banco de dados vazou no pacote: {name}")
-                        self.assertFalse(name.startswith("venv/") or name.startswith(".venv/"), f"Venv vazou no pacote: {name}")
-                        self.assertFalse(name.startswith("node_modules/") or "electron/node_modules" in name, f"node_modules vazou no pacote: {name}")
-                        self.assertFalse(name.endswith(".log"), f"Arquivo de log vazou no pacote: {name}")
+                        self.assertFalse(name.endswith((".db", ".sqlite", ".sqlite3")), f"Banco vazou: {name}")
+                        self.assertFalse(name.startswith("venv/") or name.startswith(".venv/"), f"Venv vazou: {name}")
+                        self.assertFalse("electron/node_modules" in name, f"node_modules vazou: {name}")
+                        self.assertFalse(name.endswith(".log"), f"Log vazou: {name}")
             finally:
-                if fake_created:
-                    fake_env.unlink(missing_ok=True)
+                builder.STAGE_APP = old_stage
+                builder.DIST = old_dist
 
     def test_atualizacao_apply_now_preserves_user_data_and_supports_rollback(self):
         """Valida se _apply_now protege arquivos sensíveis (.env, dados) e suporta rollback fiel."""
@@ -158,7 +146,7 @@ class TestEtapa9Empacotamento(unittest.TestCase):
             self.assertEqual((root / ".env").read_text(encoding="utf-8"), "SEGREDO=real\n")
 
     def test_apply_script_excludes_environment_and_state(self):
-        """Valida se o script de reinício (.bat) do robocopy exclui estritamente .env e .ultron-state.json."""
+        """Valida se o script PowerShell transacional exclui estritamente .env, dados e .ultron-state.json."""
         import atualizacao
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -173,47 +161,12 @@ class TestEtapa9Empacotamento(unittest.TestCase):
             backup = Path(tmpdir) / "backup"
             backup.mkdir()
 
-            script_path = mgr._write_apply_script(staging, backup)
+            script_path = mgr._write_apply_script(staging, backup, target_version="3.1.1")
             self.assertTrue(script_path.is_file())
+            self.assertTrue(str(script_path).endswith(".ps1"))
             conteudo = script_path.read_text(encoding="utf-8")
             self.assertIn("/XF *.log .env .ultron-state.json", conteudo)
-
-    def test_installer_clean_windows_dependency_detection(self):
-        """Valida que o instalador ultron_setup exige dependências externas e falha claramente na ausência."""
-        from installer import ultron_setup
-
-        console = ultron_setup.Console(ROOT)
-        with patch.object(ultron_setup, "command_path", return_value=None):
-            with patch.dict(os.environ, {"PATH": ""}, clear=True):
-                # Sem node no PATH
-                with self.assertRaises(ultron_setup.SetupError) as ctx_node:
-                    ultron_setup.find_node(console)
-                self.assertIn("Node.js não encontrado", str(ctx_node.exception))
-
-    def test_step_doctor_returns_nonzero_on_critical_failure(self):
-        """step_doctor retorna 1 quando falha item crítico e 0 quando só avisos falham."""
-        from installer import ultron_setup
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            fake_root = Path(tmpdir)
-            console = ultron_setup.Console(fake_root)
-            fake_py = fake_root / "python.exe"
-            with patch.object(ultron_setup, "run", return_value=type("R", (), {"returncode": 1})()), \
-                 patch.object(ultron_setup.urllib.request, "urlopen", side_effect=OSError("offline")):
-                code_fail = ultron_setup.step_doctor(fake_root, console, fake_py, False)
-            self.assertEqual(code_fail, 1)
-
-            for rel in ultron_setup.REQUIRED_FILES:
-                p = fake_root / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("# stub", encoding="utf-8")
-            electron_exe = fake_root / "electron" / "node_modules" / "electron" / "dist" / "electron.exe"
-            electron_exe.parent.mkdir(parents=True, exist_ok=True)
-            electron_exe.write_bytes(b"MZ")
-            with patch.object(ultron_setup, "run", return_value=type("R", (), {"returncode": 0})()), \
-                 patch.object(ultron_setup.urllib.request, "urlopen", side_effect=OSError("offline")):
-                code_ok = ultron_setup.step_doctor(fake_root, console, fake_py, False)
-            self.assertEqual(code_ok, 0)
+            self.assertIn("pending_verify.json", conteudo)
 
 
 if __name__ == "__main__":

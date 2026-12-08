@@ -23,7 +23,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 APP_NAME = "U.L.T.R.O.N."
 
@@ -46,14 +48,22 @@ CHAVE_PUBLICA_ATUALIZACAO = "NCth8nDKGIOqL0hkMMTrNoySPmgXJYbmPMkgowaK4RE="
 DEFAULT_REPO = "viniciusnpaula-bit/U.L.T.R.O.N.-Desktop"
 ALLOWED_HOSTS = {"api.github.com", "objects.githubusercontent.com", "github.com",
                  "release-assets.githubusercontent.com"}
-MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024
-PROTECTED = (".env", "dados", "logs", "venv", ".venv", ".git", ".ultron-state.json", "runtime")
-PROTECAO_PASTAS = {"venv", ".venv", "node_modules", "dados", "logs", ".git", "build", "__pycache__", "runtime"}
-# Nunca sobrescreve nada fora destes tipos: assim um ZIP malicioso não troca código
-# arbitrário do sistema — só arquivos do próprio pacote.
-ALLOWED_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".json", ".html", ".css", ".svg", ".png",
-                    ".ico", ".md", ".txt", ".bat", ".ps1", ".yml", ".yaml", ".toml", ".cfg",
-                    ".exe", ".dll", ".woff", ".woff2"}
+MAX_DOWNLOAD_BYTES = 700 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 1500 * 1024 * 1024
+MAX_ZIP_FILES = 25000
+MAX_PORTABLE_MARKER_BYTES = 256
+MAX_BACKUPS_RETAINED = 2
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+PROTECTED = (".env", ".portable", "dados", "logs", "venv", ".venv", ".git", ".ultron-state.json")
+PROTECAO_PASTAS = {"venv", ".venv", "node_modules", "dados", "logs", ".git", "build", "__pycache__"}
+# Nunca sobrescreve nada fora destes tipos na raiz; subpastas do pacote compilado
+# (runtime/python e electron/win-unpacked) são validadas contra o manifesto SHA-256.
+ALLOWED_SUFFIXES = {
+    ".py", ".pyi", ".pyx", ".pxd", ".pth", ".js", ".mjs", ".cjs", ".json", ".html", ".css",
+    ".svg", ".png", ".ico", ".md", ".txt", ".bat", ".ps1", ".yml", ".yaml", ".toml", ".cfg",
+    ".exe", ".dll", ".pyd", ".so", ".lib", ".asar", ".pak", ".bin", ".dat", ".node",
+    ".woff", ".woff2", ".ttf", ".otf", ".pem", ".crt", ".typed", ".template",
+}
 STATE_NAME = ".ultron-state.json"
 
 
@@ -64,25 +74,6 @@ class UpdateError(RuntimeError):
 def _version_tuple(value: str) -> tuple[int, ...]:
     parts = re.findall(r"\d+", str(value or ""))
     return tuple(int(part) for part in parts[:4]) or (0,)
-
-
-def _caminho_bat(caminho) -> str:
-    """Caminho seguro para interpolar em um .bat.
-
-    O cmd expande `%VAR%` mesmo dentro de aspas, então `%` vira `%%`. Quando
-    possível usa o caminho curto 8.3, que elimina acentos/espaços (o .bat é lido
-    pelo cmd antes de o `chcp` valer para as linhas seguintes).
-    """
-    texto = str(caminho)
-    try:
-        import ctypes
-
-        buffer = ctypes.create_unicode_buffer(32768)
-        if ctypes.windll.kernel32.GetShortPathNameW(texto, buffer, len(buffer)):
-            texto = buffer.value
-    except Exception:
-        pass
-    return texto.replace("%", "%%").replace('"', "'")
 
 
 def _current_version(root: Path) -> str:
@@ -103,9 +94,7 @@ def _url_permitida(url: str, allowed_hosts: set[str]) -> str:
         parsed = urllib.parse.urlsplit(url)
     except ValueError as error:
         raise UpdateError("Endereço de atualização inválido.") from error
-    if parsed.scheme not in {"https", "http"}:
-        raise UpdateError("Endereço de atualização inválido.")
-    if parsed.scheme != "https" and os.environ.get("ULTRON_UPDATE_ALLOW_HTTP") != "1":
+    if parsed.scheme != "https":
         raise UpdateError("A atualização exige HTTPS.")
     if parsed.username or parsed.password:
         raise UpdateError("Endereço de atualização inválido.")
@@ -179,7 +168,7 @@ def _download(url: str, destino: Path, allowed_hosts: set[str]) -> tuple[int, st
 class UpdateManager:
     def __init__(self, root: Path, repo: str | None = None, log=None) -> None:
         self.root = Path(root).resolve()
-        self.repo = (repo or os.environ.get("ULTRON_UPDATE_REPO") or DEFAULT_REPO).strip()
+        self.repo = (repo or DEFAULT_REPO).strip()
         self.log = log or (lambda _msg: None)
         self._lock = threading.Lock()
         self._job: dict | None = None
@@ -202,10 +191,16 @@ class UpdateManager:
     def _save_state(self, **values) -> dict:
         state = {**self._state(), **values, "updated_at": time.time()}
         self._state_cache = dict(state)
+        tmp_path = self._state_path.with_suffix(".tmp")
         try:
-            self._state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            tmp_path.replace(self._state_path)
         except OSError:
-            pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return state
 
     def describe(self) -> dict:
@@ -253,7 +248,10 @@ class UpdateManager:
             tag = str(release.get("tag_name") or release.get("name") or "").strip()
             latest = tag.lstrip("vV")
             assets = release.get("assets") or []
-            zip_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".zip")), None)
+            zip_asset = next(
+                (a for a in assets if str(a.get("name", "")).lower().endswith("-portable.zip")),
+                next((a for a in assets if str(a.get("name", "")).lower().endswith(".zip")), None),
+            )
             sums_asset = next((a for a in assets if str(a.get("name", "")).lower() == "sha256sums.txt"), None)
             sig_asset = next((a for a in assets if str(a.get("name", "")).lower() == "sha256sums.txt.sig"), None)
             resultado = {
@@ -291,7 +289,10 @@ class UpdateManager:
         tag = str(release.get("tag_name") or "")
         latest = tag.lstrip("vV")
         assets = release.get("assets") or []
-        zip_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".zip")), None)
+        zip_asset = next(
+            (a for a in assets if str(a.get("name", "")).lower().endswith("-portable.zip")),
+            next((a for a in assets if str(a.get("name", "")).lower().endswith(".zip")), None),
+        )
         sums_asset = next((a for a in assets if str(a.get("name", "")).lower() == "sha256sums.txt"), None)
         sig_asset = next((a for a in assets if str(a.get("name", "")).lower() == "sha256sums.txt.sig"), None)
         resultado = {
@@ -317,18 +318,18 @@ class UpdateManager:
         return bool(enabled)
 
     # ------------------------------------------------------------- aplicação
-    def apply(self, *, restart_after: bool = True) -> dict:
-        """Passo 2 do botão: baixa, confere o SHA-256, aplica launcher/setup e deixa o
-        resto escrito no disco.
+    def apply(self, *, restart_after: bool = False) -> dict:
+        """Prepara a atualização em staging: baixa, confere assinatura Ed25519 + SHA-256
+        e gera o script transacional sem sobrescrever arquivos em uso.
 
-        O que decide reiniciar é `needs_restart`: verdadeiro quando algum arquivo em
-        uso (ULTRON.exe, ULTRON-Setup.exe, .pyc, a própria interface) foi trocado.
+        A execução do atualizador ocorre exclusivamente via launch_apply() (rota CRITICO + PIN).
         Roda em thread; o progresso fica em self._job."""
+        _ = restart_after
         if self._job and self._job.get("status") in {"baixando", "aplicando", "pronto"}:
             return self._job
         self._job = {"status": "baixando", "percent": 0, "message": "Consultando o GitHub…",
                      "started_at": time.time(), "needs_restart": False}
-        thread = threading.Thread(target=self._apply_worker, args=(restart_after,),
+        thread = threading.Thread(target=self._apply_worker, args=(False,),
                                   name="ultron-update", daemon=True)
         thread.start()
         return self._job
@@ -338,6 +339,8 @@ class UpdateManager:
             self._job = {**self._job, **values}
 
     def _apply_worker(self, restart_after: bool) -> None:
+        work: Path | None = None
+        sucesso_staging = False
         try:
             info = self.check()
             if info.get("status") != "ok":
@@ -354,9 +357,12 @@ class UpdateManager:
                 self._set_job(status="erro", message="O Release não publica SHA256SUMS.txt; atualização recusada.")
                 return
 
+            target_version = str(info.get("latest_version") or "").strip()
+            safe_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", target_version) or "unknown"
             self._set_job(status="baixando", percent=5, message=f"Baixando {asset['name']}…")
-            work = Path(tempfile.mkdtemp(prefix="ultron-update-"))
-            destino = work / str(asset["name"])
+            work = self._updates_root() / f"staging-{safe_ver}-{secrets.token_hex(6)}"
+            work.mkdir(parents=True, exist_ok=False)
+            destino = work / Path(str(asset["name"])).name
             allowed = set(ALLOWED_HOSTS)
             _, digest = _download(str(asset["url"]), destino, allowed)
 
@@ -364,16 +370,14 @@ class UpdateManager:
             try:
                 sums_bytes = _request(str(info["checksums"]), accept="text/plain", limit=512 * 1024)
             except (urllib.error.URLError, OSError, UpdateError):
-                shutil.rmtree(work, ignore_errors=True)
                 self._set_job(status="erro", message="Não consegui baixar o SHA256SUMS.txt do Release.")
                 return
             if not self._assinatura_confere(info, sums_bytes):
-                shutil.rmtree(work, ignore_errors=True)
                 self.log("Atualização recusada: assinatura do SHA256SUMS.txt inválida ou ausente.")
                 self._set_job(status="erro", needs_restart=False,
                               message=("Assinatura da atualização inválida ou ausente. "
                                        "Por segurança o pacote foi descartado. "
-                                       "Baixe o Release manualmente em " + str(info.get("html_url") or "github.com")))
+                                       f"Baixe o Release manualmente em https://github.com/{self.repo}/releases"))
                 return
 
             self._set_job(percent=45, message="Conferindo o SHA-256 do pacote…")
@@ -385,11 +389,9 @@ class UpdateManager:
                     esperado = partes[0].lower()
                     break
             if not esperado:
-                shutil.rmtree(work, ignore_errors=True)
                 self._set_job(status="erro", message="O pacote não está listado no SHA256SUMS.txt.")
                 return
             if esperado != digest:
-                shutil.rmtree(work, ignore_errors=True)
                 self._set_job(status="erro", message="SHA-256 não confere: o download foi descartado.")
                 self.log("Atualização recusada: hash diferente.")
                 return
@@ -397,63 +399,54 @@ class UpdateManager:
             self._set_job(status="aplicando", percent=60, message="Preparando os arquivos…")
             staging = work / "staging"
             staging.mkdir()
-            with zipfile.ZipFile(destino) as archive:
-                if archive.testzip() is not None:
-                    raise UpdateError("O ZIP está corrompido.")
-                for item in archive.infolist():
-                    nome = item.filename.replace("\\", "/")
-                    if nome.endswith("/") or nome.startswith("__MACOSX"):
-                        continue
-                    partes = Path(nome).parts
-                    if any(parte in {"..", ""} for parte in partes) or Path(nome).is_absolute():
-                        raise UpdateError("O ZIP contém caminho inseguro.")
-                    partes_lower = [p.lower() for p in partes]
-                    if partes_lower[0] in PROTECTED or any(parte in PROTECAO_PASTAS for parte in partes_lower):
-                        continue
-                    if Path(nome).suffix.lower() not in ALLOWED_SUFFIXES:
-                        continue
-                    alvo = staging.joinpath(*partes)
-                    alvo.parent.mkdir(parents=True, exist_ok=True)
-                    with archive.open(item) as origem, alvo.open("wb") as saida:
-                        shutil.copyfileobj(origem, saida)
+            arquivos_preparados = self._extrair_zip_seguro(destino, staging)
 
             if not (staging / "electron" / "package.json").is_file():
                 raise UpdateError("O pacote não parece ser do ULTRON (sem electron/package.json).")
 
-            backup = self._backup_root() / f"backup-{self.current_version}-{time.strftime('%Y%m%d-%H%M%S')}"
-            self._set_job(percent=75, message="Aplicando os arquivos que não estão em uso…")
-            trocados_agora, pendentes, backup_pre = self._apply_now(staging)
-            # `pending_backup` aponta para o backup PRE-APPLY (só os arquivos
-            # sobrescritos) — é o que o rollback precisa. `last_backup` é a cópia
-            # completa feita pelo .bat, usada só se a troca final falhar.
-            self._save_state(pending_backup=str(backup_pre), last_backup=str(backup),
-                             pending_version=str(info.get("latest_version")),
-                             applied_manifest=self._manifest(staging),
-                             pending_version_files=pendentes)
+            self._validar_release_manifest(staging, target_version=target_version)
+            destino.unlink(missing_ok=True)
 
-            if pendentes:
-                # ainda há arquivos em uso: a troca final precisa de um processo livre
-                script = self._write_apply_script(staging, backup)
-                self._set_job(status="pronto", percent=100, needs_restart=True,
-                              message=(f"{info['latest_version']} aplicada. "
-                                       f"Reinicie para concluir {len(pendentes)} arquivo(s)."),
-                              script=str(script), backup=str(backup), version=str(info.get("latest_version")),
-                              applied=len(trocados_agora), pending=len(pendentes))
-            else:
-                self._set_job(status="pronto", percent=100, needs_restart=False,
-                              message=f"{info['latest_version']} aplicada. Já está em uso.",
-                              backup=str(backup), version=str(info.get("latest_version")),
-                              applied=len(trocados_agora), pending=0)
-            self.log(f"Atualização {info['latest_version']}: {len(trocados_agora)} arquivo(s) aplicados, "
-                     f"{len(pendentes)} aguardando reinício.")
-            if restart_after is not None:
-                self._save_state(restart_after=bool(restart_after))
+            backup = self._updates_root() / f"backup-{self.current_version}-{time.strftime('%Y%m%d-%H%M%S')}"
+            self._set_job(percent=75, message="Preparando pacote verificado em staging…")
+            self._save_state(
+                last_backup=str(backup),
+                pending_version=target_version,
+                applied_manifest=self._manifest(staging),
+                pending_version_files=arquivos_preparados,
+                restart_after=False,
+            )
+
+            script = self._write_apply_script(staging, backup, target_version=target_version)
+            self._limpar_artefatos_antigos(manter_staging=work, manter_script=script)
+            sucesso_staging = True
+            self._set_job(
+                status="pronto",
+                percent=100,
+                needs_restart=True,
+                message=(
+                    f"{target_version} preparada em staging. "
+                    "Execute a atualização com confirmação e PIN para aplicar e reiniciar."
+                ),
+                script=str(script),
+                backup=str(backup),
+                version=target_version,
+                applied=0,
+                pending=max(1, len(arquivos_preparados)),
+            )
+            self.log(
+                f"Atualização {target_version} preparada em staging "
+                f"({len(arquivos_preparados)} arquivo(s)); aguardando execução explícita."
+            )
         except UpdateError as error:
             self._set_job(status="erro", message=str(error))
             self.log(f"Atualização falhou: {error}")
         except Exception as error:  # noqa: BLE001 - nunca deixa a thread morrer em silêncio
             self._set_job(status="erro", message=f"Falha inesperada na atualização ({type(error).__name__}).")
             self.log(f"Atualização falhou: {type(error).__name__}")
+        finally:
+            if not sucesso_staging and work is not None and work.exists():
+                shutil.rmtree(work, ignore_errors=True)
 
     def _assinatura_confere(self, info: dict, sums_bytes: bytes) -> bool:
         """Confere SHA256SUMS.txt.sig (Ed25519) com a chave pública embutida.
@@ -516,11 +509,162 @@ class UpdateManager:
         return aplicados, pendentes, backup
 
     # ------------------------------------------------------------- apoio
-    def _backup_root(self) -> Path:
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        destino = Path(base) / "ULTRON" / "updates"
+    def _updates_root(self) -> Path:
+        if (self.root / ".portable").is_file():
+            destino = self.root / "dados" / "updates"
+        else:
+            base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+            destino = Path(base) / "ULTRON" / "updates"
         destino.mkdir(parents=True, exist_ok=True)
         return destino
+
+    def _backup_root(self) -> Path:
+        return self._updates_root()
+
+    def _limpar_artefatos_antigos(
+        self,
+        *,
+        manter_staging: Path | None = None,
+        manter_script: Path | None = None,
+        proteger_backups: set[Path] | None = None,
+    ) -> None:
+        raiz = self._updates_root().resolve()
+        protegidos: set[Path] = set()
+        for item in (proteger_backups or set()):
+            try:
+                protegidos.add(Path(item).resolve())
+            except OSError:
+                pass
+        estado = self._state()
+        for chave in ("last_backup", "pending_backup"):
+            val = estado.get(chave)
+            if isinstance(val, str) and val.strip():
+                try:
+                    protegidos.add(Path(val).resolve())
+                except OSError:
+                    pass
+        pv_path = self._pending_verify_path()
+        if pv_path.is_file():
+            try:
+                pv = json.loads(pv_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(pv, dict) and pv.get("state") in {"pending", "rolling_back", "rollback_failed"}:
+                    bkp = pv.get("backup")
+                    if isinstance(bkp, str) and bkp.strip():
+                        protegidos.add(Path(bkp).resolve())
+            except (OSError, ValueError):
+                pass
+
+        manter_staging_res = manter_staging.resolve() if manter_staging else None
+        manter_script_res = manter_script.resolve() if manter_script else None
+
+        for cand in raiz.glob("staging-*"):
+            if cand.is_dir():
+                try:
+                    if manter_staging_res is not None and cand.resolve() == manter_staging_res:
+                        continue
+                except OSError:
+                    continue
+                shutil.rmtree(cand, ignore_errors=True)
+
+        for cand in raiz.glob("apply-update-*.ps1"):
+            if cand.is_file():
+                try:
+                    if manter_script_res is not None and cand.resolve() == manter_script_res:
+                        continue
+                except OSError:
+                    continue
+                try:
+                    cand.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        backups = [p for p in raiz.glob("backup-*") if p.is_dir()]
+        backups.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        mantidos = 0
+        for bkp in backups:
+            try:
+                bkp_res = bkp.resolve()
+            except OSError:
+                continue
+            if bkp_res in protegidos:
+                continue
+            if mantidos < MAX_BACKUPS_RETAINED:
+                mantidos += 1
+                continue
+            shutil.rmtree(bkp, ignore_errors=True)
+
+    def _extrair_zip_seguro(self, zip_path: Path, staging: Path) -> list[str]:
+        """Extrai o pacote ZIP para staging com defesas contra Zip Bomb, symlinks,
+        path traversal, drive-relative paths e rejeição fail-closed de caminhos protegidos."""
+        staging_resolved = staging.resolve()
+        total_files = 0
+        total_bytes = 0
+        extraidos: list[str] = []
+
+        with zipfile.ZipFile(zip_path) as archive:
+            if archive.testzip() is not None:
+                raise UpdateError("O ZIP está corrompido.")
+            for item in archive.infolist():
+                raw_name = item.filename
+                if "\x00" in raw_name:
+                    raise UpdateError("O ZIP contém caminho inseguro.")
+                nome = raw_name.replace("\\", "/")
+                if item.is_dir() or nome.endswith("/"):
+                    continue
+
+                mode = (item.external_attr >> 16) & 0o170000
+                if mode != 0 and mode not in (stat.S_IFREG, stat.S_IFDIR):
+                    raise UpdateError("O ZIP contém link simbólico ou entrada especial não permitida.")
+
+                if (
+                    nome.startswith("/")
+                    or PureWindowsPath(raw_name).is_absolute()
+                    or PureWindowsPath(raw_name).drive
+                    or Path(nome).is_absolute()
+                    or Path(nome).drive
+                ):
+                    raise UpdateError("O ZIP contém caminho inseguro.")
+
+                partes = Path(nome).parts
+                if not partes or any(parte in {"", ".", ".."} or ":" in parte for parte in partes):
+                    raise UpdateError("O ZIP contém caminho inseguro.")
+
+                if len(partes) == 1 and partes[0].lower() == ".portable":
+                    with archive.open(item) as origem:
+                        marker = origem.read(MAX_PORTABLE_MARKER_BYTES + 1)
+                    if len(marker) > MAX_PORTABLE_MARKER_BYTES:
+                        raise UpdateError("Marcador .portable inválido ou grande demais.")
+                    continue
+
+                partes_lower = [p.lower() for p in partes]
+                if partes_lower[0] in PROTECTED or any(parte in PROTECAO_PASTAS for parte in partes_lower):
+                    raise UpdateError(f"O ZIP contém caminho protegido não permitido: {nome}")
+
+                total_files += 1
+                if total_files > MAX_ZIP_FILES:
+                    raise UpdateError("O pacote excede o limite máximo de arquivos permitidos.")
+
+                alvo = staging.joinpath(*partes)
+                try:
+                    alvo_resolved = alvo.resolve()
+                except OSError as err:
+                    raise UpdateError("O ZIP contém caminho inseguro.") from err
+                if not alvo_resolved.is_relative_to(staging_resolved):
+                    raise UpdateError("O ZIP contém caminho inseguro.")
+
+                alvo.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(item) as origem, alvo.open("wb") as saida:
+                    while True:
+                        chunk = origem.read(64 * 1024)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_UNCOMPRESSED_BYTES:
+                            raise UpdateError("O pacote excede o limite máximo de tamanho descompactado.")
+                        saida.write(chunk)
+                extraidos.append(alvo.relative_to(staging).as_posix())
+
+        return sorted(extraidos)
 
     def _manifest(self, folder: Path) -> dict[str, str]:
         manifesto = {}
@@ -529,51 +673,180 @@ class UpdateManager:
                 manifesto[arquivo.relative_to(folder).as_posix()] = hashlib.sha256(arquivo.read_bytes()).hexdigest()
         return manifesto
 
-    def _write_apply_script(self, staging: Path, backup: Path) -> Path:
-        """Script .bat que espera o ULTRON sair, troca os arquivos e reabre.
+    def _validar_release_manifest(self, staging: Path, target_version: str | None = None) -> dict:
+        """Valida RELEASE_MANIFEST.json de forma estrita e fail-closed."""
+        staging_resolved = staging.resolve()
+        manifest_path = staging / "RELEASE_MANIFEST.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            raise UpdateError("RELEASE_MANIFEST.json ausente: atualização recusada.")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            raise UpdateError(f"RELEASE_MANIFEST.json ilegível: {type(err).__name__}") from err
+        if not isinstance(manifest, dict):
+            raise UpdateError("RELEASE_MANIFEST.json inválido.")
+        if manifest.get("schema") != 1:
+            raise UpdateError("Versão de schema do RELEASE_MANIFEST.json não suportada.")
+        if str(manifest.get("arch") or "").strip().lower() != "win-x64":
+            raise UpdateError("Arquitetura do RELEASE_MANIFEST.json incompatível.")
 
-        A troca usa robocopy com /XD nas pastas protegidas: dados do usuário,
-        ambiente Python e node_modules ficam intactos.
-        """
-        destino = self._backup_root() / f"aplicar-{int(time.time())}.bat"
+        manifest_ver = str(manifest.get("version") or "").strip()
+        if not manifest_ver:
+            raise UpdateError("RELEASE_MANIFEST.json sem versão declarada.")
+
+        pkg_path = staging / "electron" / "package.json"
+        if not pkg_path.is_file() or pkg_path.is_symlink():
+            raise UpdateError("electron/package.json ausente no pacote.")
+        try:
+            pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            raise UpdateError(f"electron/package.json ilegível: {type(err).__name__}") from err
+        pkg_ver = str((pkg_data if isinstance(pkg_data, dict) else {}).get("version") or "").strip()
+        if pkg_ver != manifest_ver:
+            raise UpdateError("Versão divergente entre RELEASE_MANIFEST.json e electron/package.json.")
+
+        if target_version is not None and str(target_version).strip():
+            if manifest_ver != str(target_version).strip():
+                raise UpdateError("Versão do pacote diverge da versão do Release.")
+
+        if _version_tuple(manifest_ver) <= _version_tuple(self.current_version):
+            raise UpdateError("Downgrade ou replay de versão recusado.")
+
+        files_map = manifest.get("files")
+        if not isinstance(files_map, dict) or not files_map:
+            raise UpdateError("RELEASE_MANIFEST.json inválido ou vazio.")
+
+        declarados: set[str] = set()
+        for rel_posix, meta in files_map.items():
+            if not isinstance(rel_posix, str) or not rel_posix or rel_posix != rel_posix.strip():
+                raise UpdateError("Entrada de caminho inválida no RELEASE_MANIFEST.json.")
+            if "\x00" in rel_posix or "\\" in rel_posix or rel_posix.startswith("/"):
+                raise UpdateError(f"Caminho inválido no RELEASE_MANIFEST.json: {rel_posix}")
+            if PureWindowsPath(rel_posix).is_absolute() or PureWindowsPath(rel_posix).drive:
+                raise UpdateError(f"Caminho inválido no RELEASE_MANIFEST.json: {rel_posix}")
+            partes = Path(rel_posix).parts
+            if not partes or any(p in {"", ".", ".."} or ":" in p for p in partes):
+                raise UpdateError(f"Caminho inseguro no RELEASE_MANIFEST.json: {rel_posix}")
+            partes_lower = [p.lower() for p in partes]
+            if partes_lower[0] in PROTECTED or any(p in PROTECAO_PASTAS for p in partes_lower):
+                raise UpdateError(f"RELEASE_MANIFEST.json referencia caminho protegido: {rel_posix}")
+            if rel_posix == "RELEASE_MANIFEST.json":
+                raise UpdateError("RELEASE_MANIFEST.json não pode declarar a si próprio.")
+            if not isinstance(meta, dict):
+                raise UpdateError(f"Metadados inválidos no manifesto para {rel_posix}.")
+
+            candidato = staging.joinpath(*partes)
+            try:
+                cand_res = candidato.resolve()
+            except OSError as err:
+                raise UpdateError(f"Caminho inválido no manifesto: {rel_posix}") from err
+            if not cand_res.is_relative_to(staging_resolved):
+                raise UpdateError(f"Caminho fora do staging no manifesto: {rel_posix}")
+            if not candidato.is_file() or candidato.is_symlink():
+                raise UpdateError(f"Arquivo ausente do pacote conforme RELEASE_MANIFEST.json: {rel_posix}")
+
+            esperado = str(meta.get("sha256") or "").strip().lower()
+            if not _SHA256_HEX_RE.fullmatch(esperado):
+                raise UpdateError(f"SHA-256 ausente ou inválido no manifesto para {rel_posix}.")
+            if "size" in meta:
+                esperado_tam = meta["size"]
+                if not isinstance(esperado_tam, int) or isinstance(esperado_tam, bool):
+                    raise UpdateError(f"Tamanho inválido no manifesto para {rel_posix}.")
+                if candidato.stat().st_size != esperado_tam:
+                    raise UpdateError(f"Tamanho divergente em {rel_posix}.")
+
+            digest = hashlib.sha256()
+            with candidato.open("rb") as fh:
+                while True:
+                    bloco = fh.read(65536)
+                    if not bloco:
+                        break
+                    digest.update(bloco)
+            if digest.hexdigest().lower() != esperado:
+                raise UpdateError(f"Integridade falhou em {rel_posix} (SHA-256 divergente).")
+            declarados.add(candidato.relative_to(staging).as_posix())
+
+        reais = {p.relative_to(staging).as_posix() for p in staging.rglob("*") if p.is_file()}
+        esperados = declarados | {"RELEASE_MANIFEST.json"}
+        extras = sorted(reais - esperados)
+        if extras:
+            raise UpdateError(f"Arquivo extra não declarado no RELEASE_MANIFEST.json: {extras[0]}")
+        faltantes = sorted(esperados - reais)
+        if faltantes:
+            raise UpdateError(f"Arquivo ausente em staging: {faltantes[0]}")
+        return manifest
+
+    def _pending_verify_path(self) -> Path:
+        try:
+            import config
+            return Path(getattr(config, "DIR_DADOS", self.root / "dados")) / "pending_verify.json"
+        except Exception:
+            return self.root / "dados" / "pending_verify.json"
+
+    def _write_apply_script(self, staging: Path, backup: Path, target_version: str = "") -> Path:
+        """Script PowerShell transacional que aguarda processos, faz backup, aplica runtime+app.asar e reabre."""
+        destino = self._backup_root() / f"apply-update-{int(time.time())}.ps1"
         reabrir = self.root / "ULTRON.exe"
-        raiz_bat = _caminho_bat(self.root)
-        staging_bat = _caminho_bat(staging)
-        backup_bat = _caminho_bat(backup)
-        reabrir_bat = _caminho_bat(reabrir)
-        script = f"""@echo off
-chcp 65001 >nul
-title Aplicando atualização do U.L.T.R.O.N.
-echo Aguardando o ULTRON fechar...
-:espera
-tasklist /FI "IMAGENAME eq ULTRON.exe" | find /I "ULTRON.exe" >nul && (timeout /t 1 /nobreak >nul & goto espera)
-tasklist /FI "IMAGENAME eq electron.exe" | find /I "electron.exe" >nul && (timeout /t 1 /nobreak >nul & goto espera)
-echo Backup em "{backup_bat}"...
-robocopy "{raiz_bat}" "{backup_bat}" /E /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build runtime /XF *.log .env .ultron-state.json >nul
-echo Copiando a versão nova...
-robocopy "{staging_bat}" "{raiz_bat}" /E /IS /IT /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build runtime /XF *.log .env .ultron-state.json >nul
-if errorlevel 8 goto falhou
-echo Atualização aplicada.
-start "" "{reabrir_bat}"
-exit /b 0
-:falhou
-echo A cópia falhou. Restaurando a versão anterior...
-robocopy "{backup_bat}" "{raiz_bat}" /E /IS /IT /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build runtime /XF *.log .env .ultron-state.json >nul
-start "" "{reabrir_bat}"
-exit /b 1
+        verify_path = self._pending_verify_path()
+        verify_path.parent.mkdir(parents=True, exist_ok=True)
+        root_ps = str(self.root).replace("'", "''")
+        staging_ps = str(staging).replace("'", "''")
+        backup_ps = str(backup).replace("'", "''")
+        reabrir_ps = str(reabrir).replace("'", "''")
+        verify_ps = str(verify_path).replace("'", "''")
+        from_ver = self.current_version.replace("'", "''")
+        to_ver = str(target_version or "").replace("'", "''")
+
+        script = f"""$ErrorActionPreference = 'Stop'
+$Root = '{root_ps}'
+$Staging = '{staging_ps}'
+$Backup = '{backup_ps}'
+$Launcher = '{reabrir_ps}'
+$PendingVerify = '{verify_ps}'
+
+$targets = @('ULTRON', 'U.L.T.R.O.N. Desktop', 'python', 'pythonw')
+for ($i = 0; $i -lt 60; $i++) {{
+    $alive = Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+        $targets -contains $_.ProcessName -and $_.Path -and $_.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)
+    }}
+    if (-not $alive) {{ break }}
+    Start-Sleep -Milliseconds 500
+}}
+
+New-Item -ItemType Directory -Force -Path $Backup | Out-Null
+& robocopy $Root $Backup /E /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json | Out-Null
+if ($LASTEXITCODE -ge 8) {{ throw "Backup falhou com codigo $LASTEXITCODE" }}
+
+try {{
+    & robocopy $Staging $Root /E /IS /IT /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json | Out-Null
+    if ($LASTEXITCODE -ge 8) {{ throw "Copia falhou com codigo $LASTEXITCODE" }}
+    $verifyPayload = @{{ from_version = '{from_ver}'; to_version = '{to_ver}'; backup = $Backup; verified = $false }} | ConvertTo-Json -Compress
+    Set-Content -Path $PendingVerify -Value $verifyPayload -Encoding UTF8
+    if (Test-Path $Launcher) {{ Start-Process -FilePath $Launcher -WorkingDirectory $Root }}
+    exit 0
+}} catch {{
+    & robocopy $Backup $Root /E /IS /IT /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json | Out-Null
+    if (Test-Path $Launcher) {{ Start-Process -FilePath $Launcher -WorkingDirectory $Root }}
+    exit 1
+}}
 """
         destino.write_text(script, encoding="utf-8", newline="\r\n")
         return destino
 
     def launch_apply(self) -> bool:
-        """Inicia o script de aplicação (a troca acontece depois que o app sair)."""
+        """Inicia o script PowerShell transacional de atualização após o encerramento."""
         job = self._job or {}
         script = job.get("script")
         if not script or not Path(script).is_file():
             return False
         try:
-            # A janela do script PRECISA existir: é ela que espera o ULTRON sair.
-            subprocess.Popen(["cmd", "/c", "start", "", "cmd", "/c", str(script)], cwd=str(self.root))
+            if str(script).lower().endswith(".ps1"):
+                subprocess.Popen(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                    cwd=str(self.root),
+                )
+            else:
+                subprocess.Popen(["cmd", "/c", "start", "", "cmd", "/c", str(script)], cwd=str(self.root))
             return True
         except OSError:
             return False

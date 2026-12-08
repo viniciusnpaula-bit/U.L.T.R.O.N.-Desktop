@@ -7,11 +7,18 @@ import teclado
 def _pin_pelo_teclado(pedido):
     if not teclado.disponivel():
         return False
+    bloqueado, _ate = seguranca.pin_lockout_ativo()
+    if bloqueado:
+        seguranca.log_seg(pedido["origem"], pedido["acao"], pedido["risco"], "DENY", "pin_locked_out")
+        return False
     pin = teclado.ler_linha("PIN: ", mascarar=True, timeout=30)
     ok = pin is not None and seguranca.pin_valido(pin)
     if not ok:
+        seguranca.registrar_falha_pin()
         seguranca.log_seg(pedido["origem"], pedido["acao"], pedido["risco"], "DENY", "pin_invalid_or_missing")
-    return ok
+        return False
+    seguranca.limpar_falhas_pin()
+    return True
 
 
 def confirmar_terminal(msg, pedido):

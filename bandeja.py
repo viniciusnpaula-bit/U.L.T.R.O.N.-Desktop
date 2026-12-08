@@ -35,6 +35,8 @@ def _icone(_ativo=True):
 
 def executar(pausado):
     """Mostra o ícone e bloqueia até o usuário escolher 'Sair'."""
+    import sessao
+
     def alternar(icon, item):
         pausado.clear() if pausado.is_set() else pausado.set()
         icon.icon = _icone(not pausado.is_set())
@@ -42,6 +44,21 @@ def executar(pausado):
 
     def texto_pausa(item):
         return "Retomar escuta" if pausado.is_set() else "Pausar escuta"
+
+    def texto_sessao(item):
+        return "Bloquear sessão" if sessao.esta_desbloqueada() else "Desbloquear sessão"
+
+    def alternar_sessao(icon, item):
+        if sessao.esta_desbloqueada():
+            sessao.bloquear()
+            icon.title = "Ultron: bloqueado"
+            return
+        try:
+            import main as core_main
+            if core_main._desbloquear_inicial():
+                icon.title = "Ultron: ouvindo"
+        except Exception:
+            pass
 
     def _abrir_logs(icon, item):
         pasta_logs = getattr(config, "DIR_LOGS", Path(config.BASE) / "logs")
@@ -51,6 +68,7 @@ def executar(pausado):
 
     menu = pystray.Menu(
         pystray.MenuItem(texto_pausa, alternar, default=True),
+        pystray.MenuItem(texto_sessao, alternar_sessao),
         pystray.MenuItem("Abrir pasta de logs", _abrir_logs),
         pystray.MenuItem("Sair do Ultron", lambda icon, item: icon.stop()),
     )

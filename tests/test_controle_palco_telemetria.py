@@ -178,6 +178,9 @@ class TelemetriaEApiTests(unittest.TestCase):
 
     def test_rota_api_telemetria_retorna_resumo(self):
         import desktop_api
+        import sessao
+        sessao.desbloquear("pin")
+        self.addCleanup(sessao.bloquear)
 
         class _FakeRuntime:
             def telemetria_resumo(self):

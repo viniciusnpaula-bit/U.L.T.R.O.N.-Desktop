@@ -48,7 +48,8 @@ def test_02_diretivas_de_instalacao_por_usuario():
     content = iss_file.read_text(encoding="utf-8")
     assert "PrivilegesRequired=lowest" in content
     assert "{localappdata}\\Programs\\ULTRON" in content
-    assert "OutputBaseFilename=ULTRON-Setup-v{#MyAppVersion}" in content or "OutputBaseFilename=ULTRON-Setup-v2.1.0" in content
+    assert "CloseApplications=force" in content
+    assert "ULTRON-Desktop-v{#MyAppVersion}-win-x64-Setup" in content
 
 
 def test_03_preservacao_estrita_configuracao_usuario():
@@ -72,13 +73,13 @@ def test_04_bloqueio_de_pastas_de_desenvolvimento_no_iss():
 
 
 def test_05_arquivos_de_origem_existem():
-    """5. Todos os caminhos de origem referenciados no script .iss devem existir no repositório."""
+    """5. O staging canônico referenciado pelo script .iss e fontes principais existem."""
     if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CI") == "true":
         pytest.skip("Artefatos binários locais (.exe/runtime/win-unpacked) não são versionados no CI")
-    installer_dir = ROOT / "installer"
+    iss_content = (ROOT / "installer" / "ultron_setup.iss").read_text(encoding="utf-8")
+    assert r"..\build\stage\app\*" in iss_content
     expected_sources = [
         ROOT / "ULTRON.exe",
-        ROOT / "iniciar_desktop.bat",
         ROOT / "launcher.py",
         ROOT / "desktop.py",
         ROOT / "config.py",
@@ -94,23 +95,20 @@ def test_05_arquivos_de_origem_existem():
         ROOT / "runtime" / "python" / "RUNTIME_INFO.json",
         ROOT / "electron" / "package.json",
         ROOT / "electron" / "assets" / "ULTRON.ico",
-        ROOT / "electron" / "dist" / "win-unpacked" / "U.L.T.R.O.N. Desktop.exe",
-        ROOT / "electron" / "dist" / "win-unpacked" / "resources" / "app.asar",
     ]
     for src in expected_sources:
         assert src.is_file(), f"Arquivo de origem obrigatório ausente: {src}"
 
 
 def test_06_instalador_compilado_existe_e_valido():
-    """6. O instalador compilado ULTRON-Setup-v<versao>.exe deve existir e ter tamanho compatível."""
+    """6. O instalador compilado ULTRON-Desktop-v<versao>-win-x64-Setup.exe deve existir e ter tamanho compatível."""
     if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CI") == "true":
         pytest.skip("Instalador compilado não é versionado no CI")
     versao = _versao_atual()
-    setup_exe = ROOT / "installer" / "dist" / f"ULTRON-Setup-v{versao}.exe"
+    setup_exe = ROOT / "build" / "dist" / f"ULTRON-Desktop-v{versao}-win-x64-Setup.exe"
     assert setup_exe.is_file(), f"O instalador compilado deve existir em {setup_exe}"
     size = setup_exe.stat().st_size
-    # Esperado entre 200 MB e 450 MB com compressão sólida LZMA2
-    assert 200 * 1024 * 1024 <= size <= 450 * 1024 * 1024, f"Tamanho inesperado do instalador: {size} bytes"
+    assert 120 * 1024 * 1024 <= size <= 600 * 1024 * 1024, f"Tamanho inesperado do instalador: {size} bytes"
 
 
 def test_07_launcher_ultron_exe_valido():

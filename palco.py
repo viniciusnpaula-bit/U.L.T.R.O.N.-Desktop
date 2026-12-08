@@ -449,14 +449,254 @@ def _normalizar_noticias(alvo: str, titulo: str) -> dict | None:
     }
 
 
+def _num_finito(valor, casas: int = 1):
+    try:
+        n = float(valor)
+    except (TypeError, ValueError):
+        return None
+    if not (n == n and abs(n) != float("inf")):
+        return None
+    return round(n, casas) if casas > 0 else round(n)
+
+
+def _int_finito(valor, default: int = 0) -> int:
+    try:
+        return int(round(float(valor)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalizar_clima(alvo, titulo: str = "") -> dict | None:
+    raw = alvo
+    if isinstance(raw, str):
+        bruto = raw.strip()
+        if not bruto:
+            return None
+        try:
+            raw = json.loads(bruto)
+        except Exception:
+            return None
+    if not isinstance(raw, dict):
+        return None
+
+    cidade = _titulo_limpo(raw.get("cidade") or titulo, "Clima")
+    regiao = _titulo_limpo(raw.get("regiao") or "")
+    try:
+        dia_foco = max(0, min(4, int(raw.get("dia_foco") or 0)))
+    except (TypeError, ValueError):
+        dia_foco = 0
+
+    atual_raw = raw.get("atual") if isinstance(raw.get("atual"), dict) else {}
+    atual = None
+    if atual_raw:
+        temp_a = _num_finito(atual_raw.get("temp"), 1)
+        sens_a = _num_finito(atual_raw.get("sensacao"), 1)
+        umid_a = _num_finito(atual_raw.get("umidade"), 0)
+        vent_a = _num_finito(atual_raw.get("vento"), 1)
+        cond_a = _titulo_limpo(atual_raw.get("condicao") or "tempo variável")
+        wmo_a = _int_finito(atual_raw.get("codigo_wmo"), 0)
+        eh_dia = bool(atual_raw.get("eh_dia", True))
+        if temp_a is not None:
+            atual = {
+                "temp": temp_a,
+                "sensacao": sens_a if sens_a is not None else temp_a,
+                "umidade": int(umid_a) if umid_a is not None else 0,
+                "vento": vent_a if vent_a is not None else 0.0,
+                "condicao": cond_a,
+                "codigo_wmo": wmo_a,
+                "eh_dia": eh_dia,
+            }
+
+    dias: list[dict] = []
+    for idx, d in enumerate((raw.get("dias") or [])[:5]):
+        if not isinstance(d, dict):
+            continue
+        t_min = _num_finito(d.get("min"), 1)
+        t_max = _num_finito(d.get("max"), 1)
+        if t_min is None or t_max is None:
+            continue
+        chuva_d = max(0, min(100, _int_finito(d.get("chuva_prob"), 0)))
+        wmo_d = _int_finito(d.get("codigo_wmo"), 0)
+        dias.append({
+            "rotulo": _titulo_limpo(d.get("rotulo") or f"Dia {idx + 1}")[:24],
+            "data": _titulo_limpo(d.get("data") or "")[:16],
+            "min": t_min,
+            "max": t_max,
+            "chuva_prob": chuva_d,
+            "codigo_wmo": wmo_d,
+            "condicao": _titulo_limpo(d.get("condicao") or "tempo variável")[:48],
+        })
+
+    horas: list[dict] = []
+    for h in (raw.get("horas") or [])[:48]:
+        if not isinstance(h, dict):
+            continue
+        temp_h = _num_finito(h.get("temp"), 1)
+        if temp_h is None:
+            continue
+        dia_idx = max(0, min(4, _int_finito(h.get("dia_idx"), 0)))
+        chuva_h = max(0, min(100, _int_finito(h.get("chuva_prob"), 0)))
+        wmo_h = _int_finito(h.get("codigo_wmo"), 0)
+        horas.append({
+            "hora": _titulo_limpo(h.get("hora") or "00h")[:12],
+            "dia_idx": dia_idx,
+            "temp": temp_h,
+            "chuva_prob": chuva_h,
+            "codigo_wmo": wmo_h,
+        })
+
+    if atual is None and not dias:
+        return None
+    if dia_foco >= max(1, len(dias)):
+        dia_foco = 0
+
+    titulo_palco = _titulo_limpo(titulo, f"Clima · {cidade}")
+    return {
+        "id": secrets.token_hex(16),
+        "tipo": "clima",
+        "titulo": titulo_palco,
+        "cidade": cidade,
+        "regiao": regiao,
+        "dia_foco": dia_foco,
+        "atual": atual,
+        "horas": horas,
+        "dias": dias,
+        "fonte": "",
+        "url": "",
+        "embed": False,
+        "nota": _titulo_limpo(raw.get("nota") or "Open-Meteo · previsão interativa"),
+    }
+
+
+def _normalizar_painel(alvo, titulo: str = "") -> dict | None:
+    raw = alvo
+    if isinstance(raw, str):
+        bruto = raw.strip()
+        if not bruto:
+            return None
+        try:
+            raw = json.loads(bruto)
+        except Exception:
+            return None
+    if not isinstance(raw, dict):
+        return None
+
+    metricas: list[dict] = []
+    for m in (raw.get("metricas") or [])[:6]:
+        if not isinstance(m, dict):
+            continue
+        rot = _titulo_limpo(m.get("rotulo") or "")[:40]
+        val = _titulo_limpo(m.get("valor") or "")[:48]
+        if not rot or not val:
+            continue
+        metricas.append({
+            "rotulo": rot,
+            "valor": val,
+            "detalhe": _titulo_limpo(m.get("detalhe") or "")[:64],
+            "destaque": bool(m.get("destaque")),
+        })
+
+    grafico = None
+    g_raw = raw.get("grafico") if isinstance(raw.get("grafico"), dict) else None
+    if g_raw:
+        g_tipo = str(g_raw.get("tipo") or "barra").strip().lower()
+        if g_tipo not in {"barra", "linha", "progresso"}:
+            g_tipo = "barra"
+        series: list[dict] = []
+        for pt in (g_raw.get("series") or [])[:24]:
+            if not isinstance(pt, dict):
+                continue
+            val_num = _num_finito(pt.get("valor"), 2)
+            if val_num is None:
+                continue
+            item_pt: dict = {
+                "rotulo": _titulo_limpo(pt.get("rotulo") or "-")[:28],
+                "valor": val_num,
+                "destaque": bool(pt.get("destaque")),
+            }
+            vmin = _num_finito(pt.get("valor_min"), 2)
+            if vmin is not None:
+                item_pt["valor_min"] = vmin
+            vsec = _num_finito(pt.get("secundario"), 2)
+            if vsec is not None:
+                item_pt["secundario"] = vsec
+            series.append(item_pt)
+        if series:
+            grafico = {
+                "tipo": g_tipo,
+                "titulo": _titulo_limpo(g_raw.get("titulo") or "")[:80],
+                "unidade": _titulo_limpo(g_raw.get("unidade") or "")[:16],
+                "series": series,
+            }
+
+    itens: list[dict] = []
+    for it in (raw.get("itens") or [])[:12]:
+        if isinstance(it, str):
+            it = {"titulo": it}
+        if not isinstance(it, dict):
+            continue
+        t_it = _titulo_limpo(it.get("titulo") or "")[:120]
+        if not t_it:
+            continue
+        itens.append({
+            "titulo": t_it,
+            "detalhe": _texto_limpo(it.get("detalhe") or "")[:240].strip(),
+            "tag": _titulo_limpo(it.get("tag") or "")[:24],
+            "tempo": _titulo_limpo(it.get("tempo") or "")[:32],
+        })
+
+    if not metricas and grafico is None and not itens:
+        return None
+
+    badge = _titulo_limpo(raw.get("badge") or "DADOS")[:24].upper()
+    titulo_final = _titulo_limpo(titulo or raw.get("titulo") or "", "Painel visual")
+    return {
+        "id": secrets.token_hex(16),
+        "tipo": "painel",
+        "titulo": titulo_final,
+        "subtitulo": _titulo_limpo(raw.get("subtitulo") or "")[:120],
+        "badge": badge,
+        "metricas": metricas,
+        "grafico": grafico,
+        "itens": itens,
+        "fonte": "",
+        "url": "",
+        "embed": False,
+        "nota": _titulo_limpo(raw.get("nota") or "projeção visual do núcleo"),
+    }
+
+
+def mostrar_clima(dados: dict | str, titulo: str = "") -> dict:
+    """Publica cartão interativo de clima com curvas horárias e previsão de 5 dias."""
+    normalizado = _normalizar_clima(dados, titulo)
+    if not normalizado:
+        return _erro("Dados de clima inválidos ou vazios para exibir no palco.")
+    _publicar(normalizado)
+    return {"ok": True, "mensagem": f"Previsão visual de {normalizado['cidade']} exibida no palco.", "palco": normalizado}
+
+
+def mostrar_painel(dados: dict | str, titulo: str = "") -> dict:
+    """Publica painel visual estruturado (KPIs, gráficos SVG e listas) no palco."""
+    normalizado = _normalizar_painel(dados, titulo)
+    if not normalizado:
+        return _erro("Dados do painel inválidos ou vazios para exibir no palco.")
+    _publicar(normalizado)
+    return {"ok": True, "mensagem": f"Painel '{normalizado['titulo']}' exibido no palco.", "palco": normalizado}
+
+
 def mostrar(tipo: str = "auto", alvo: str = "", titulo: str = "") -> dict:
     """Mostra algo no palco. Devolve um dicionário com ok/mensagem/erro."""
     tipo = str(tipo or "auto").strip().lower()
-    alvo = str(alvo or "").strip()
+    alvo_raw = alvo
+    alvo = str(alvo or "").strip() if not isinstance(alvo, dict) else ""
     titulo = _titulo_limpo(titulo)
 
     if tipo in {"fechar", "fechar_palco", "limpar"}:
         return fechar()
+    if tipo == "clima":
+        return mostrar_clima(alvo_raw, titulo)
+    if tipo in {"painel", "grafico", "dashboard"}:
+        return mostrar_painel(alvo_raw, titulo)
     if tipo in {"noticias", "noticia"}:
         dados = _normalizar_noticias(alvo, titulo)
         if not dados:

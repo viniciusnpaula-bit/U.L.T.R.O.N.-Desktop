@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import desktop_api
+import sessao
 
 
 @pytest.fixture
@@ -29,6 +30,7 @@ def mock_runtime():
 
 @pytest.fixture
 def api_server(mock_runtime):
+    sessao.desbloquear("pin")
     token = "test-token-bloco2-12345678901234567890"
     server, origin_url = desktop_api.create_server(mock_runtime, token, host="127.0.0.1", port=0)
     t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -36,6 +38,7 @@ def api_server(mock_runtime):
     yield server.server_address, token
     server.shutdown()
     server.server_close()
+    sessao.bloquear()
 
 
 def test_get_bloco2_sucesso(api_server):
@@ -95,6 +98,7 @@ def test_bloco2_integracao_com_runtime_real(tmp_path, monkeypatch):
     monkeypatch.setattr(processos_ops, "DADOS_DIR", tmp_path)
     monkeypatch.setattr(processos_ops, "ARQUIVO_CONFIG", tmp_path / "bloco2.json")
 
+    sessao.desbloquear("pin")
     rt = DesktopRuntime(start_voice=False)
     token = "test-token-bloco2-real-1234567890123456"
     server, _origin = desktop_api.create_server(rt, token, host="127.0.0.1", port=0)
@@ -124,3 +128,4 @@ def test_bloco2_integracao_com_runtime_real(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+        sessao.bloquear()

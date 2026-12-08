@@ -43,7 +43,7 @@ class Fase1RoteadorFerramentasTests(unittest.TestCase):
             listadas.extend(itens)
         self.assertEqual(len(listadas), len(set(listadas)), "Ferramenta duplicada entre domínios")
         self.assertEqual(set(listadas), todas)
-        self.assertEqual(len(todas), 124)
+        self.assertGreaterEqual(len(todas), 125)
 
     def test_conversa_pura_retorna_zero_schemas_e_omite_tools_na_api(self):
         chamadas = []

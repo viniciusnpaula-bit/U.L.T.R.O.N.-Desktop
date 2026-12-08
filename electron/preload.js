@@ -64,17 +64,34 @@ contextBridge.exposeInMainWorld('ultron', Object.freeze({
   mobilePairingStatus: () => ipcRenderer.invoke('mobile:pairing-status'),
   mobilePairingRotate: (deviceId, killswitchSeparado) => ipcRenderer.invoke('mobile:pairing-rotate', deviceId, killswitchSeparado === true),
   mobilePairingRevoke: deviceId => ipcRenderer.invoke('mobile:pairing-revoke', deviceId),
+  configureMobileFirewall: () => ipcRenderer.invoke('mobile:firewall-configure'),
   mobileTelemetrySubscribe: (action, opts) => ipcRenderer.invoke('mobile:telemetry-subscribe', action, opts),
   setZoom: enabled => ipcRenderer.invoke('view:zoom', enabled === true),
   selectMicrophone: deviceId => ipcRenderer.invoke('api:microphone-device', deviceId),
-  confirmation: (requestId, approved, pin) => ipcRenderer.invoke('api:confirmation', requestId, approved, pin),
+  confirmation: (requestId, approved, pin, operationDigest) =>
+    ipcRenderer.invoke('api:confirmation', requestId, approved, pin, operationDigest),
   emergencyStop: () => ipcRenderer.invoke('api:emergency-stop'),
+  onboardingStatus: () => ipcRenderer.invoke('onboarding:status'),
+  onboardingSetProvider: (provider, apiKey, makePrimary) =>
+    ipcRenderer.invoke('onboarding:set-provider', provider, apiKey, makePrimary),
+  onboardingTestAi: provider => ipcRenderer.invoke('onboarding:test-ai', provider),
+  onboardingSetPin: (pin, currentPin) => ipcRenderer.invoke('onboarding:set-pin', pin, currentPin),
+  onboardingComplete: (diagnosticMode, skippedSteps) =>
+    ipcRenderer.invoke('onboarding:complete', diagnosticMode, skippedSteps),
+  onboardingReopen: () => ipcRenderer.invoke('onboarding:reopen'),
+  diagnosticsReport: () => ipcRenderer.invoke('api:diagnostics'),
   setAutostart: enabled => ipcRenderer.invoke('api:autostart', enabled === true),
   shutdown: () => ipcRenderer.invoke('api:shutdown'),
   quitApp: () => ipcRenderer.invoke('app:quit'),
   toggleHud: () => ipcRenderer.invoke('hud:toggle'),
   publishHudSnapshot: snapshot => ipcRenderer.invoke('hud:publish', snapshot),
   setIslandVisibility: payload => ipcRenderer.invoke('island:visibility', payload),
+  audioMixer: () => ipcRenderer.invoke('audio:mixer'),
+  setAudioMixer: payload => ipcRenderer.invoke('audio:mixer-set', payload),
+  mediaControl: action => ipcRenderer.invoke('media:control', action),
+  mediaLyrics: () => ipcRenderer.invoke('media:lyrics'),
+  skillsGraph: () => ipcRenderer.invoke('api:skills-graph'),
+  setKeepAwake: enabled => ipcRenderer.invoke('system:keep-awake', enabled === true),
   onPushEvent: callback => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('api:push-event', listener);
@@ -96,7 +113,7 @@ contextBridge.exposeInMainWorld('ultron', Object.freeze({
     return () => ipcRenderer.removeListener('hud:run-command', listener);
   },
   hudActionResult: (requestId, accepted) => ipcRenderer.send('hud:action-result', requestId, accepted === true),
-  version: '3.1.0',
+  version: '3.5.0',
   onSessionLocked: callback => {
     const listener = () => callback();
     ipcRenderer.on('session:locked', listener);

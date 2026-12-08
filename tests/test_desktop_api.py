@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import desktop_api
+import sessao
 from desktop_api import create_server
 from desktop_runtime import DesktopRuntime
 
@@ -207,6 +208,7 @@ class FakeRuntime:
 
 class DesktopApiTests(unittest.TestCase):
     def setUp(self):
+        sessao.desbloquear("pin")
         self.runtime = FakeRuntime()
         self.token = secrets.token_urlsafe(32)
         self.server, self.url = create_server(self.runtime, self.token)
@@ -217,6 +219,7 @@ class DesktopApiTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=1)
+        sessao.bloquear()
 
     def call(self, path, method="GET", data=None, raw=None, headers=None, use_token=True):
         payload = raw if raw is not None else (None if data is None else json.dumps(data).encode())
@@ -342,6 +345,10 @@ class DesktopApiTests(unittest.TestCase):
         status, _ = self.call("/api/v1/confirmations", method="POST",
                               data={"request_id": "r1", "approved": "yes", "pin": "2468"})
         self.assertEqual(status, 400)
+        status, erro_pin = self.call("/api/v1/confirmations", method="POST",
+                                     data={"request_id": "r1", "approved": True, "pin": "9" * 65})
+        self.assertEqual(status, 400)
+        self.assertEqual(erro_pin["error"], "invalid_confirmation_payload")
         status, result = self.call("/api/v1/confirmations", method="POST",
                                    data={"request_id": "r1", "approved": True, "pin": "2468"})
         self.assertEqual(status, 200)
@@ -669,15 +676,54 @@ class RuntimeSkillsTests(unittest.TestCase):
         with patch("skills.listar", return_value=[]), patch("skills.pendentes", return_value=[]):
             self.assertEqual(self.runtime.skills_listar(), {"skills": [], "pendentes": []})
 
-    def test_aprovar_devolve_slug(self):
+    def test_aprovar_exige_confirmacao_e_devolve_slug(self):
+        with patch("skills.aprovar", return_value="x") as m_apr:
+            with self.assertRaises(PermissionError):
+                self.runtime.skills_aprovar("x")
+            self.assertEqual(m_apr.call_count, 0)
+
+        rt = DesktopRuntime(start_voice=False)
+        parar = threading.Event()
+
+        def aprovar_uma():
+            while not parar.is_set():
+                for ev in rt.poll_events():
+                    if ev.get("type") == "confirmation_request":
+                        rt.answer_confirmation(
+                            ev["request_id"], True, operation_digest=ev.get("operation_digest")
+                        )
+                        return
+                parar.wait(0.01)
+
         with patch("skills.aprovar", return_value="x"):
-            self.assertEqual(self.runtime.skills_aprovar("x"), {"ok": True, "slug": "x"})
+            t = threading.Thread(target=aprovar_uma, daemon=True)
+            t.start()
+            res = rt.skills_aprovar("x")
+            t.join(timeout=2)
+        parar.set()
+        self.assertEqual(res, {"ok": True, "slug": "x"})
 
     def test_aprovar_colisao_propaga_erro(self):
-        with patch("skills.aprovar", side_effect=ValueError("já existe")):
-            with self.assertRaises(ValueError):
-                self.runtime.skills_aprovar("x")
+        rt = DesktopRuntime(start_voice=False)
+        parar = threading.Event()
 
+        def aprovar_uma():
+            while not parar.is_set():
+                for ev in rt.poll_events():
+                    if ev.get("type") == "confirmation_request":
+                        rt.answer_confirmation(
+                            ev["request_id"], True, operation_digest=ev.get("operation_digest")
+                        )
+                        return
+                parar.wait(0.01)
+
+        with patch("skills.aprovar", side_effect=ValueError("já existe")):
+            t = threading.Thread(target=aprovar_uma, daemon=True)
+            t.start()
+            with self.assertRaises(ValueError):
+                rt.skills_aprovar("x")
+            t.join(timeout=2)
+        parar.set()
 
     def test_skills_http_rotas_rejeitam_nao_autenticado_slug_invalido_e_ciclo_real(self):
         import tempfile
@@ -691,11 +737,14 @@ class RuntimeSkillsTests(unittest.TestCase):
                  patch.object(skills, "USO", base / ".uso.json"):
                 skills.invalidar()
                 slug = skills.criar("Abrir Relatorio", "Abre relatorio", "pedir relatorio", "1. Abrir pasta")
-                server, url = create_server(self.runtime, "tok-" + "s" * 40)
+                sessao.desbloquear("pin")
+                rt = DesktopRuntime(start_voice=False)
+                tok = "tok-" + "s" * 40
+                server, url = create_server(rt, tok)
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    def req_call(path, method="GET", body=None, token="tok-" + "s" * 40):
+                    def req_call(path, method="GET", body=None, token=tok):
                         headers = {}
                         if token is not None:
                             headers["X-ULTRON-Token"] = token
@@ -715,38 +764,174 @@ class RuntimeSkillsTests(unittest.TestCase):
                     self.assertEqual(req_call("/api/v1/skills", token=None)[0], 401)
                     self.assertEqual(req_call("/api/v1/skills/approve", "POST", {"nome": slug}, token=None)[0], 401)
 
-                    # Traversal e identificador inexistente -> rejeitados
-                    self.assertEqual(req_call("/api/v1/skills/approve", "POST", {"nome": "../evil"})[0], 409)
-                    self.assertEqual(req_call("/api/v1/skills/discard", "POST", {"nome": "../evil"})[0], 400)
-                    self.assertEqual(req_call("/api/v1/skills/approve", "POST", {"nome": "nao-existe"})[0], 409)
-                    self.assertEqual(req_call("/api/v1/skills/discard", "POST", {"nome": 123})[0], 400)
+                    stop_resp = threading.Event()
+                    modo_aprovacao = {"approved": False}
 
-                    # Listagem real devolve pendente com corpo e depois aprova
-                    st, lista = req_call("/api/v1/skills")
-                    self.assertEqual(st, 200)
-                    self.assertEqual(len(lista["pendentes"]), 1)
-                    self.assertEqual(lista["pendentes"][0]["slug"], slug)
-                    st, ok_ap = req_call("/api/v1/skills/approve", "POST", {"nome": slug})
-                    self.assertEqual(st, 200)
-                    self.assertEqual(ok_ap, {"ok": True, "slug": slug})
+                    def responder_loop():
+                        while not stop_resp.is_set():
+                            for ev in rt.poll_events():
+                                if ev.get("type") == "confirmation_request":
+                                    req_call(
+                                        "/api/v1/confirmations",
+                                        "POST",
+                                        {
+                                            "request_id": ev["request_id"],
+                                            "approved": modo_aprovacao["approved"],
+                                            "operation_digest": ev.get("operation_digest"),
+                                        },
+                                    )
+                            stop_resp.wait(0.01)
 
-                    # Dupla aprovação após já aprovada devolve 409 conflict
-                    st, _ = req_call("/api/v1/skills/approve", "POST", {"nome": slug})
-                    self.assertEqual(st, 409)
+                    resp_thread = threading.Thread(target=responder_loop, daemon=True)
+                    resp_thread.start()
+                    try:
+                        # Aprovação negada pelo usuário -> 403 action_denied e skill permanece pendente
+                        st_neg, body_neg = req_call("/api/v1/skills/approve", "POST", {"nome": slug})
+                        self.assertEqual(st_neg, 403)
+                        self.assertEqual(body_neg["error"], "action_denied")
+                        self.assertEqual(len(skills.pendentes()), 1)
 
-                    # Novo rascunho pode ser descartado
-                    slug2 = skills.criar("Rascunho Temporario", "Tmp", "teste", "1. Nada")
-                    st, ok_ds = req_call("/api/v1/skills/discard", "POST", {"nome": slug2})
-                    self.assertEqual(st, 200)
-                    self.assertEqual(ok_ds, {"ok": True})
-                    _, final = req_call("/api/v1/skills")
-                    self.assertEqual(final["pendentes"], [])
-                    self.assertEqual([s["slug"] for s in final["skills"]], [slug])
+                        modo_aprovacao["approved"] = True
+
+                        # Traversal e identificador inexistente -> rejeitados
+                        self.assertEqual(req_call("/api/v1/skills/approve", "POST", {"nome": "../evil"})[0], 409)
+                        self.assertEqual(req_call("/api/v1/skills/discard", "POST", {"nome": "../evil"})[0], 400)
+                        self.assertEqual(req_call("/api/v1/skills/approve", "POST", {"nome": "nao-existe"})[0], 409)
+                        self.assertEqual(req_call("/api/v1/skills/discard", "POST", {"nome": 123})[0], 400)
+
+                        # Listagem real devolve pendente com corpo e depois aprova
+                        st, lista = req_call("/api/v1/skills")
+                        self.assertEqual(st, 200)
+                        self.assertEqual(len(lista["pendentes"]), 1)
+                        self.assertEqual(lista["pendentes"][0]["slug"], slug)
+                        st, ok_ap = req_call("/api/v1/skills/approve", "POST", {"nome": slug})
+                        self.assertEqual(st, 200)
+                        self.assertEqual(ok_ap, {"ok": True, "slug": slug})
+
+                        # Dupla aprovação após já aprovada devolve 409 conflict
+                        st, _ = req_call("/api/v1/skills/approve", "POST", {"nome": slug})
+                        self.assertEqual(st, 409)
+
+                        # Novo rascunho pode ser descartado
+                        slug2 = skills.criar("Rascunho Temporario", "Tmp", "teste", "1. Nada")
+                        st, ok_ds = req_call("/api/v1/skills/discard", "POST", {"nome": slug2})
+                        self.assertEqual(st, 200)
+                        self.assertEqual(ok_ds, {"ok": True})
+                        _, final = req_call("/api/v1/skills")
+                        self.assertEqual(final["pendentes"], [])
+                        self.assertEqual([s["slug"] for s in final["skills"]], [slug])
+                    finally:
+                        stop_resp.set()
+                        resp_thread.join(timeout=1)
                 finally:
+                    sessao.bloquear()
                     server.shutdown()
                     server.server_close()
                     thread.join(timeout=1)
                     skills.invalidar()
+
+
+class Etapa3HttpRoutesTests(unittest.TestCase):
+    def test_mobile_firewall_e_tarefas_aprovar_com_confirmacao_2threads_e_reason(self):
+        import mobile_pairing
+        import tarefas_longas
+
+        sessao.desbloquear("pin")
+        self.addCleanup(sessao.bloquear)
+        rt = DesktopRuntime(start_voice=False)
+        tok = "tok-" + "e" * 40
+        server, url = create_server(rt, tok)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            def req_call(path, body=None):
+                headers = {"X-ULTRON-Token": tok, "Content-Type": "application/json"}
+                raw = json.dumps(body).encode("utf-8") if body is not None else b"{}"
+                r = Request(url + path, data=raw, headers=headers, method="POST")
+                try:
+                    with urlopen(r, timeout=3) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except HTTPError as err:
+                    data = err.read().decode("utf-8")
+                    err.close()
+                    return err.code, json.loads(data) if data else {}
+
+            # Payload não vazio é rejeitado antes de chegar ao runtime
+            st_bad, body_bad = req_call("/api/v1/mobile/firewall", {"extra": True})
+            self.assertEqual(st_bad, 400)
+            self.assertEqual(body_bad["error"], "empty_payload_required")
+
+            stop_resp = threading.Event()
+            decisao = {"approved": False}
+
+            def responder_loop():
+                while not stop_resp.is_set():
+                    for ev in rt.poll_events():
+                        if ev.get("type") == "confirmation_request":
+                            req_call(
+                                "/api/v1/confirmations",
+                                {
+                                    "request_id": ev["request_id"],
+                                    "approved": decisao["approved"],
+                                    "operation_digest": ev.get("operation_digest"),
+                                },
+                            )
+                    stop_resp.wait(0.01)
+
+            resp_t = threading.Thread(target=responder_loop, daemon=True)
+            resp_t.start()
+            try:
+                with patch.object(
+                    mobile_pairing,
+                    "garantir_firewall_windows",
+                    return_value={"configured": True, "port": 8765},
+                ) as m_fw:
+                    st_den, body_den = req_call("/api/v1/mobile/firewall", {})
+                    self.assertEqual(st_den, 403)
+                    self.assertEqual(body_den["error"], "action_denied")
+                    self.assertEqual(body_den["reason"], "user_cancelled")
+                    self.assertEqual(m_fw.call_count, 0)
+
+                    decisao["approved"] = True
+                    st_ok, body_ok = req_call("/api/v1/mobile/firewall", {})
+                    self.assertEqual(st_ok, 200)
+                    self.assertTrue(body_ok["ok"])
+                    self.assertEqual(m_fw.call_count, 1)
+
+                decisao["approved"] = False
+                with patch.object(
+                    tarefas_longas,
+                    "resolver_aprovacao",
+                    return_value={"id": "abcdef123456", "status": "concluida"},
+                ) as m_res, patch.object(tarefas_longas, "listar", return_value=[]), \
+                     patch.object(tarefas_longas, "ativas_count", return_value=0), \
+                     patch.object(tarefas_longas, "pendentes_aprovacao_count", return_value=0), \
+                     patch.object(tarefas_longas, "ledger", return_value={}):
+                    st_t_den, body_t_den = req_call(
+                        "/api/v1/tarefas/aprovar",
+                        {"id": "abcdef123456", "aprovada": True},
+                    )
+                    self.assertEqual(st_t_den, 403)
+                    self.assertEqual(body_t_den["error"], "action_denied")
+                    self.assertEqual(body_t_den["reason"], "user_cancelled")
+                    self.assertEqual(m_res.call_count, 0)
+
+                    decisao["approved"] = True
+                    st_t_ok, body_t_ok = req_call(
+                        "/api/v1/tarefas/aprovar",
+                        {"id": "abcdef123456", "aprovada": True},
+                    )
+                    self.assertEqual(st_t_ok, 200)
+                    self.assertEqual(body_t_ok["tarefa"]["id"], "abcdef123456")
+                    self.assertEqual(m_res.call_count, 1)
+            finally:
+                stop_resp.set()
+                resp_t.join(timeout=1)
+        finally:
+            sessao.bloquear()
+            server.shutdown()
+            server.server_close()
+            srv_thread.join(timeout=1)
 
 
 if __name__ == "__main__":

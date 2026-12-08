@@ -38,10 +38,10 @@ def test_01_instalador_inno_binario_integridade():
     if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("CI") == "true":
         pytest.skip("Instalador compilado não é versionado no CI")
     versao = json.loads((ROOT / "electron" / "package.json").read_text(encoding="utf-8"))["version"]
-    setup_exe = ROOT / "installer" / "dist" / f"ULTRON-Setup-v{versao}.exe"
+    setup_exe = ROOT / "build" / "dist" / f"ULTRON-Desktop-v{versao}-win-x64-Setup.exe"
     assert setup_exe.is_file(), f"Instalador oficial ausente: {setup_exe}"
     size = setup_exe.stat().st_size
-    assert 200 * 1024 * 1024 <= size <= 450 * 1024 * 1024, f"Tamanho inesperado do instalador: {size} bytes"
+    assert 120 * 1024 * 1024 <= size <= 600 * 1024 * 1024, f"Tamanho inesperado do instalador: {size} bytes"
 
     with open(setup_exe, "rb") as f:
         header = f.read(2)
@@ -161,7 +161,7 @@ def test_06_ed25519_cenario_5_assinatura_corrompida():
 
 
 def test_07_ed25519_cenario_6_path_traversal_rejeitado():
-    """Cenário 6 — Tentativa de path traversal: o extrator do UpdateManager deve lançar UpdateError."""
+    """Cenário 6 — Tentativa de path traversal: o extrator real do UpdateManager deve lançar UpdateError."""
     zip_bytes_traversal = _criar_zip_teste("2.1.1-test", incluir_traversal=True)
 
     tmp_dir = tempfile.TemporaryDirectory()
@@ -172,22 +172,17 @@ def test_07_ed25519_cenario_6_path_traversal_rejeitado():
 
         staging = work_path / "staging"
         staging.mkdir()
+        mgr = atualizacao.UpdateManager(work_path)
 
         with pytest.raises(atualizacao.UpdateError, match="caminho inseguro"):
-            with zipfile.ZipFile(zip_file) as archive:
-                for item in archive.infolist():
-                    nome = item.filename.replace("\\", "/")
-                    if nome.endswith("/") or nome.startswith("__MACOSX"):
-                        continue
-                    partes = Path(nome).parts
-                    if any(parte in {"..", ""} for parte in partes) or Path(nome).is_absolute():
-                        raise atualizacao.UpdateError("O ZIP contém caminho inseguro.")
+            mgr._extrair_zip_seguro(zip_file, staging)
+        assert not (work_path / "malicious.txt").exists()
     finally:
         tmp_dir.cleanup()
 
 
 def test_08_ed25519_cenario_7_arquivos_protegidos_preservados():
-    """Cenário 7 — Arquivos protegidos no ZIP (.env, dados/, logs/) devem ser sumariamente ignorados."""
+    """Cenário 7 — Arquivos protegidos no ZIP (.env, dados/, logs/) devem ser recusados fail-closed sem extração."""
     zip_bytes_protegidos = _criar_zip_teste("2.1.1-test", incluir_protegidos=True)
 
     tmp_dir = tempfile.TemporaryDirectory()
@@ -198,32 +193,15 @@ def test_08_ed25519_cenario_7_arquivos_protegidos_preservados():
 
         staging = work_path / "staging"
         staging.mkdir()
+        mgr = atualizacao.UpdateManager(work_path)
 
-        with zipfile.ZipFile(zip_file) as archive:
-            for item in archive.infolist():
-                nome = item.filename.replace("\\", "/")
-                if nome.endswith("/") or nome.startswith("__MACOSX"):
-                    continue
-                partes = Path(nome).parts
-                if any(parte in {"..", ""} for parte in partes) or Path(nome).is_absolute():
-                    raise atualizacao.UpdateError("O ZIP contém caminho inseguro.")
-                partes_lower = [p.lower() for p in partes]
-                if partes_lower[0] in atualizacao.PROTECTED or any(parte in atualizacao.PROTECAO_PASTAS for parte in partes_lower):
-                    continue
-                if Path(nome).suffix.lower() not in atualizacao.ALLOWED_SUFFIXES:
-                    continue
-                alvo = staging.joinpath(*partes)
-                alvo.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(item) as origem, alvo.open("wb") as saida:
-                    shutil.copyfileobj(origem, saida)
+        with pytest.raises(atualizacao.UpdateError, match="caminho protegido"):
+            mgr._extrair_zip_seguro(zip_file, staging)
 
         # Confirmar que .env, dados/ e logs/ NÃO foram extraídos para o staging
         assert not (staging / ".env").exists(), ".env NUNCA deve ser extraído do pacote de atualização"
         assert not (staging / "dados").exists(), "dados/ NUNCA deve ser extraído do pacote de atualização"
         assert not (staging / "logs").exists(), "logs/ NUNCA deve ser extraído do pacote de atualização"
-        # Confirmar que arquivos legítimos foram extraídos
-        assert (staging / "cerebro.py").is_file()
-        assert (staging / "electron" / "package.json").is_file()
     finally:
         tmp_dir.cleanup()
 

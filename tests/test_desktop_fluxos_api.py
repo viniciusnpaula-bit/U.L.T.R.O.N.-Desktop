@@ -6,6 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from desktop_api import create_server
+import sessao
 
 
 class Runtime:
@@ -21,6 +22,7 @@ class Runtime:
 
 class DirectWorkflowApiTests(unittest.TestCase):
     def setUp(self):
+        sessao.desbloquear("pin")
         self.runtime = Runtime()
         self.token = secrets.token_urlsafe(32)
         self.server, self.url = create_server(self.runtime, self.token)
@@ -31,6 +33,7 @@ class DirectWorkflowApiTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=1)
+        sessao.bloquear()
 
     def call(self, body):
         request = Request(

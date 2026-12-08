@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-RUNTIME_DIR = ROOT_DIR / "build" / "runtime" / "python"
+RUNTIME_DIR = ROOT_DIR / "runtime" / "python"
 PYTHON_EXE = RUNTIME_DIR / "python.exe"
 MANIFEST_FILE = RUNTIME_DIR / "RUNTIME_INFO.json"
 

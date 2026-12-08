@@ -1,3 +1,10 @@
+ULTRON Desktop 3.5.0 — Autorização HTTP centralizada (P0.3) e atualizador com integridade fail-closed (P0.1 Etapa 1)
+
+- **Autorização central em todas as rotas mutáveis (`seguranca.py`, `desktop_runtime.py`, `desktop_api.py`):** `AuthContext` selado, `classificar_acao_runtime()` fail-closed, `autorizar_escopo()` e `escopo_sistema()` restrito a inicialização, encerramento e monitoramento; 47 rotas mutáveis cobertas, confirmação com `operation_digest`, `session_epoch` e PIN PBKDF2 com lockout para ações CRÍTICAS.
+- **Atualização separada em preparo e execução (`atualizacao.py`, `desktop_runtime.py`):** preparo ALTO apenas baixa e verifica em staging; execução e rollback exigem confirmação CRÍTICA + PIN próprios.
+- **Integridade do pacote de atualização (`atualizacao.py`):** `RELEASE_MANIFEST.json` obrigatório com SHA-256 e tamanho por arquivo, versão vinculada (Release = manifesto = `electron/package.json`), bloqueio de downgrade/replay, zero arquivos extras, extrator seguro contra Zip Bomb, symlinks, traversal e caminhos drive-relative, exceção exclusiva para o marcador `.portable`, HTTPS obrigatório sem override por ambiente, staging em diretório controlado e retenção de backups.
+- **Electron:** botão dedicado de firewall do pareamento Mobile, QR de pareamento somente leitura, timeout de 35 s nas rotas confirmáveis e mensagens seguras para `action_denied`.
+
 ULTRON Desktop 3.1.0 — Barge-in livre, Gemini Live em tempo real, subagentes em segundo plano e atalho de temperatura
 
 - **Barge-in por fala livre e player PCM em streaming (`afe.py`, `voz.py`, `config.py`):** interrupção imediata da fala durante reprodução via AEC + WASAPI loopback (`VOZ_BARGE_IN_LIVRE`), preservando o pré-buffer do enunciado sem exigir repetir a palavra de despertar, além do `ReprodutorPcmStream` (24 kHz) com corte instantâneo em `parar_fala()`.

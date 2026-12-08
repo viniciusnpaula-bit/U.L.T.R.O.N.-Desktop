@@ -23,7 +23,11 @@ class SkillRapidaTests(unittest.TestCase):
     def test_executar_aprovar_devolve_resumo_curto(self):
         with mock.patch("skills.aprovar", return_value="x") as aprovar, \
              mock.patch("skills.corpo", return_value="passo 1"):
-            r = cerebro._executar_skill_rapida("aprovar", "x")
+            negado = cerebro._executar_skill_rapida("aprovar", "x")
+            self.assertIn("AÇÃO NEGADA", negado)
+            aprovar.assert_not_called()
+
+            r = cerebro._executar_skill_rapida("aprovar", "x", confirmar=lambda *_: True, origem="desktop")
             aprovar.assert_called_once_with("x")
             self.assertIn("aprovada", r)
             self.assertNotIn("passo 1", r)          # voz não recita o corpo

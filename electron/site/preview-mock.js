@@ -1,7 +1,7 @@
 /* Pré-visualização local da interface: mock do núcleo para ver a tela no navegador.
    Não faz parte do app; o Electron injeta a ponte real (preload.js). */
 const verbose = new URLSearchParams(location.search).has('live');
-let estadoVersao = '3.1.0';
+let estadoVersao = '3.5.0';
 let jobUpdate = null;
 const agora = () => Date.now() / 1000;
 const status = () => ({
@@ -49,9 +49,9 @@ window.ultron = {
   microphone: async paused => ({ paused }),
   conversation: async () => ({ turns: [] }),
   clearConversation: async () => ({ ok: true }),
-  version: '3.1.0',
-  updateInfo: async () => ({ current_version: '3.1.0', auto_check: false, job: null }),
-  updateCheck: async () => ({ status: 'ok', current_version: '3.1.0', latest_version: '3.1.0', update_available: false, notes: '' }),
+  version: '3.5.0',
+  updateInfo: async () => ({ current_version: '3.5.0', auto_check: false, job: null }),
+  updateCheck: async () => ({ status: 'ok', current_version: '3.5.0', latest_version: '3.5.0', update_available: false, notes: '' }),
   updateApply: async () => ({ status: 'baixando' }),
   updateLaunch: async () => true,
   updateRollback: async () => true,
@@ -85,7 +85,7 @@ window.ultron = {
     hello: { disponivel: true, motivo: 'Windows Hello pronto' },
     pin_configurado: true,
     irreversiveis: ['apagar_arquivo', 'executar_comando'],
-    versao: '3.1.0',
+    versao: '3.5.0',
     historico: { cifrado: true, algoritmo: 'AES-256-GCM', chave: 'DPAPI', migrado: true },
   }),
   unlockHello: async () => ({ unlocked: true, method: 'hello' }),
@@ -175,7 +175,35 @@ window.ultron = {
   vozSalvar: async valores => valores,
   vozRestaurar: async () => ({ ok: true }),
   vozTestar: async () => ({ ok: true }),
-  microfoneTestar: async () => ({ ok: true }),
+  microfoneTestar: async () => ({ ok: true, capturando: true, nivel: 0.14, qualidade: 'bom', aviso: 'Preview mock RMS.' }),
+  onboardingStatus: async () => ({
+    completed: true,
+    diagnostic_mode: false,
+    has_ai_key: true,
+    primary_provider: 'gemini',
+    providers_configured: ['gemini'],
+    has_pin: true,
+    hello_available: true,
+    microphone: { id: null, name: 'Padrão do sistema' },
+    skipped_steps: [],
+  }),
+  onboardingSetProvider: async (provider, _apiKey, _makePrimary) => ({ ok: true, provider }),
+  onboardingTestAi: async provider => ({
+    ok: true,
+    provider: provider || 'gemini',
+    latency_ms: 142,
+    mensagem: `${provider || 'gemini'}: conectividade e inferência validadas em 142 ms.`,
+    resposta: 'OK',
+  }),
+  onboardingSetPin: async () => ({ ok: true, has_pin: true }),
+  onboardingComplete: async (diagnosticMode) => ({ ok: true, status: { completed: true, diagnostic_mode: diagnosticMode === true } }),
+  onboardingReopen: async () => ({ ok: true }),
+  diagnosticsReport: async () => ({
+    obrigatorios: [{ id: 'python', nome: 'Runtime Python', ok: true, detalhe: 'Python 3.14 disponível.' }],
+    opcionais: [{ id: 'obsidian', nome: 'Obsidian Vault', ok: false, detalhe: 'Opcional.' }],
+    ok_obrigatorios: true,
+    modo_diagnostico: false,
+  }),
   tarefasListar: async () => ({ tarefas: [], ativas: 0 }),
   telemetriaResumo: async () => ({ dias: 7, totais: { chamadas: 0, sucessos: 0, falhas: 0, rate_limits: 0, tokens_in: 0, tokens_out: 0 }, provedores: [] }),
   tarefaCancelar: async id => ({ cancelada: { id, status: 'cancelada' }, tarefas: [], ativas: 0 }),
@@ -284,12 +312,68 @@ window.ultron = {
     mobile_server_running: true,
   }),
   mobilePairingRevoke: async () => ({ revoked: true, configured: false }),
+  configureMobileFirewall: async () => ({ ok: true, firewall: { supported: true, configured: true, port: 8765, command: '' } }),
   mobileTelemetrySubscribe: async (action, opts = {}) => ({
     subscribed: action === 'subscribe',
     subscriptionId: opts?.subscriptionId || 'preview-sub-1',
     intervalMs: Number(opts?.intervalMs) || 1000,
   }),
   setIslandVisibility: async () => ({ ok: true }),
+  audioMixer: async () => ({
+    ok: true,
+    master_volume: 64,
+    master_muted: false,
+    mic_muted: false,
+    apps: [
+      { app: 'Spotify', key: 'spotify', executable: 'Spotify.exe', pid: 1001, volume: 72, muted: false, active: true },
+      { app: 'Discord', key: 'discord', executable: 'Discord.exe', pid: 1002, volume: 85, muted: false, active: false },
+    ],
+  }),
+  setAudioMixer: async payload => ({
+    ok: true,
+    master_volume: payload?.target === 'master' && Number.isFinite(payload?.volume) ? payload.volume : 64,
+    master_muted: payload?.target === 'master' && typeof payload?.muted === 'boolean' ? payload.muted : false,
+    mic_muted: payload?.target === 'mic' && typeof payload?.muted === 'boolean' ? payload.muted : false,
+    apps: [
+      { app: 'Spotify', key: 'spotify', executable: 'Spotify.exe', pid: 1001, volume: payload?.target === 'spotify' && Number.isFinite(payload?.volume) ? payload.volume : 72, muted: false, active: true },
+    ],
+  }),
+  mediaControl: async action => ({ ok: true, action }),
+  mediaLyrics: async () => ({ found: false, source: 'lrclib', title: '', artist: '', synced: [], plain: '', cached: false }),
+  skillsGraph: async () => ({
+    meta: {
+      totalTools: 4,
+      totalDomains: 2,
+      fastPathCount: 2,
+      directTurnCount: 1,
+      synergyEdgesCount: 1,
+      domains: [
+        { id: 'sistema_apps', label: 'Sistema & Apps', count: 2 },
+        { id: 'midia_audio', label: 'Mídia & Áudio', count: 2 },
+      ],
+    },
+    nodes: [
+      { id: 'core', kind: 'core', label: 'Núcleo Central', domain: 'core', domainLabel: 'Orquestrador', route: 'core', fastPath: false, directTurn: false, description: 'Núcleo local do assistente.', params: [], triggers: [], fastPathExamples: [], degree: 2 },
+      { id: 'dom:sistema_apps', kind: 'domain', label: 'Sistema & Apps', domain: 'sistema_apps', domainLabel: 'Sistema & Apps', route: 'domain', toolCount: 2, description: 'Domínio de sistema.', params: [], triggers: ['abrir', 'programa'], fastPathExamples: [], degree: 3 },
+      { id: 'dom:midia_audio', kind: 'domain', label: 'Mídia & Áudio', domain: 'midia_audio', domainLabel: 'Mídia & Áudio', route: 'domain', toolCount: 2, description: 'Domínio de áudio.', params: [], triggers: ['volume', 'som'], fastPathExamples: [], degree: 3 },
+      { id: 'abrir_programa', kind: 'tool', label: 'abrir_programa', domain: 'sistema_apps', domainLabel: 'Sistema & Apps', route: 'fast_path', fastPath: true, directTurn: true, description: 'Abre um programa instalado no PC.', params: [{ name: 'nome', type: 'string', required: true, description: 'Nome do aplicativo' }], triggers: ['abrir', 'programa'], fastPathExamples: ['abra o spotify'], degree: 2 },
+      { id: 'info_sistema', kind: 'tool', label: 'info_sistema', domain: 'sistema_apps', domainLabel: 'Sistema & Apps', route: 'fast_path', fastPath: true, directTurn: false, description: 'Consulta CPU e RAM do PC.', params: [], triggers: ['sistema', 'cpu'], fastPathExamples: ['status do pc'], degree: 1 },
+      { id: 'ajustar_volume_app', kind: 'tool', label: 'ajustar_volume_app', domain: 'midia_audio', domainLabel: 'Mídia & Áudio', route: 'fast_path', fastPath: true, directTurn: true, description: 'Calibra volume por aplicativo no WASAPI.', params: [{ name: 'aplicativo', type: 'string', required: true, description: 'App alvo' }], triggers: ['volume', 'som'], fastPathExamples: ['volume do spotify em 50'], degree: 2 },
+      { id: 'spotify_tocar', kind: 'tool', label: 'spotify_tocar', domain: 'midia_audio', domainLabel: 'Mídia & Áudio', route: 'llm', fastPath: false, directTurn: false, description: 'Reproduz música no Spotify.', params: [], triggers: ['spotify', 'tocar'], fastPathExamples: [], degree: 1 },
+    ],
+    edges: [
+      { source: 'core', target: 'dom:sistema_apps', kind: 'core_domain', reason: '' },
+      { source: 'core', target: 'dom:midia_audio', kind: 'core_domain', reason: '' },
+      { source: 'dom:sistema_apps', target: 'abrir_programa', kind: 'domain_tool', reason: '' },
+      { source: 'dom:sistema_apps', target: 'info_sistema', kind: 'domain_tool', reason: '' },
+      { source: 'dom:midia_audio', target: 'ajustar_volume_app', kind: 'domain_tool', reason: '' },
+      { source: 'dom:midia_audio', target: 'spotify_tocar', kind: 'domain_tool', reason: '' },
+      { source: 'abrir_programa', target: 'ajustar_volume_app', kind: 'cross_domain', reason: 'Abre o app e calibra seu canal WASAPI' },
+    ],
+  }),
+  setKeepAwake: async enabled => ({ ok: true, keep_awake: enabled === true }),
+  setDragActive: () => {},
+  submitShelfDrop: async (action, files) => ({ ok: true, action, count: Array.from(files || []).length, message: 'Simulado no preview.' }),
   onPushEvent: callback => {
     pushListeners.add(callback);
     return () => pushListeners.delete(callback);

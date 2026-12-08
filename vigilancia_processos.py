@@ -1,7 +1,7 @@
-"""vigilancia_processos.py: Worker em segundo plano para automações do Bloco 2.
+"""vigilancia_processos.py: Worker em segundo plano para monitoramento consultivo do Bloco 2.
 
-Monitora processos travados, temperaturas, janela ativa, abas pesadas e startup.
-Só executa ações quando Modo Admin Operacional estiver ativo e a sessão desbloqueada.
+Monitora processos travados, temperaturas, abas pesadas e RAM em modo somente leitura,
+quando a sessão está desbloqueada, sem encerrar ou alterar o sistema sem confirmação.
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 import processos_ops
-import seguranca
+import sessao
 
 _log = logging.getLogger("ultron.vigilancia_processos")
 
@@ -67,80 +67,80 @@ class VigilanciaProcessos:
             "ultimo_relatorio": self._ultimo_relatorio,
         }
 
+    def _pode_monitorar(self) -> bool:
+        return bool(sessao.esta_desbloqueada())
+
     def _executar_rotina_travados(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco2"):
+        if not self._pode_monitorar():
             return
         cfg = processos_ops.carregar_config_bloco2() if cfg is None else cfg
         if not cfg.get("matar_travados_ativo"):
             return
         try:
-            res = processos_ops.encerrar_processos_travados(matar=True)
-            if res.get("encerrados", 0) > 0:
-                self._ultimo_relatorio = f"Processos travados encerrados: {res['encerrados']}"
+            res = processos_ops.encerrar_processos_travados(matar=False)
+            travados = res.get("travados", res.get("encontrados", []))
+            qtd = len(travados) if isinstance(travados, list) else int(res.get("encontrados", 0) or 0)
+            if qtd > 0:
+                self._ultimo_relatorio = f"Processos travados detectados (consultivo): {qtd}"
                 _log.info(self._ultimo_relatorio)
         except Exception as e:
             _log.warning("Erro na rotina de travados: %s", e)
 
     def _executar_rotina_termica(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco2"):
+        if not self._pode_monitorar():
             return
         cfg = processos_ops.carregar_config_bloco2() if cfg is None else cfg
         if not cfg.get("protecao_termica_ativo"):
             return
         try:
             limite = cfg.get("protecao_termica_limite_celsius", 82)
-            res = processos_ops.proteger_temperatura(limite_celsius=limite, simular=False)
-            if res.get("risco_throttling") and res.get("processos_limitados", 0) > 0:
-                self._ultimo_relatorio = f"Alívio térmico aplicado ({res['temperatura']}°C): {res['processos_limitados']} processos contidos"
+            res = processos_ops.proteger_temperatura(limite_celsius=limite, simular=True)
+            if res.get("risco_throttling"):
+                self._ultimo_relatorio = f"Alerta térmico detectado ({res.get('temperatura')}°C); contenção aguarda confirmação."
                 _log.info(self._ultimo_relatorio)
         except Exception as e:
             _log.warning("Erro na rotina térmica: %s", e)
 
     def _executar_rotina_janela_ativa(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco2"):
+        if not self._pode_monitorar():
             return
         cfg = processos_ops.carregar_config_bloco2() if cfg is None else cfg
         if not cfg.get("otimizar_janela_ativa_ativo"):
             return
         try:
-            res = processos_ops.otimizar_janela_ativa(aplicar=True)
-            if res.get("sucesso") and not res.get("ignorado") and res.get("restaurado_anterior"):
-                _log.debug("Janela ativa priorizada: PID %s (%s)", res.get("pid_ativo"), res.get("exe"))
+            processos_ops.otimizar_janela_ativa(aplicar=False)
         except Exception as e:
             _log.warning("Erro na rotina de janela ativa: %s", e)
 
     def _executar_rotina_energia(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco2"):
+        if not self._pode_monitorar():
             return
         cfg = processos_ops.carregar_config_bloco2() if cfg is None else cfg
         if not cfg.get("plano_energia_ativo"):
             return
         try:
-            modo = cfg.get("plano_energia_modo", "auto")
-            res = processos_ops.gerenciar_plano_energia(modo=modo)
-            if res.get("gatilhos"):
-                self._ultimo_relatorio = f"Plano de energia ajustado ({res['modo']}): {', '.join(res['gatilhos'])}"
-                _log.info(self._ultimo_relatorio)
+            processos_ops.listar_planos_energia()
         except Exception as e:
             _log.warning("Erro na rotina de energia: %s", e)
 
     def _executar_rotina_abas(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco2"):
+        if not self._pode_monitorar():
             return
         cfg = processos_ops.carregar_config_bloco2() if cfg is None else cfg
         if not cfg.get("suspensao_abas_ativo"):
             return
         try:
             limite = cfg.get("suspensao_abas_limite_mb", 500)
-            res = processos_ops.suspender_abas_pesadas(limite_mb=limite, simular=False)
-            if res.get("suspensos", 0) > 0:
-                self._ultimo_relatorio = f"Abas pesadas suspensas: {res['suspensos']} ({res['mb_economizados']} MB liberados)"
+            res = processos_ops.suspender_abas_pesadas(limite_mb=limite, simular=True)
+            candidatos = res.get("suspensos", 0)
+            if candidatos > 0:
+                self._ultimo_relatorio = f"Abas pesadas detectadas (consultivo): {candidatos} ({res.get('mb_economizados', 0)} MB)"
                 _log.info(self._ultimo_relatorio)
         except Exception as e:
             _log.warning("Erro na rotina de abas: %s", e)
 
     def _executar_rotina_ram(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco2"):
+        if not self._pode_monitorar():
             return
         cfg = processos_ops.carregar_config_bloco2() if cfg is None else cfg
         if not cfg.get("limpar_ram_ativo"):
@@ -150,17 +150,15 @@ class VigilanciaProcessos:
             import psutil
             mem = psutil.virtual_memory()
             if mem.percent >= limite_pct:
-                res = processos_ops.limpar_ram_ociosa(agressivo=False)
-                if res.get("mb_liberados", 0) > 50:
-                    self._ultimo_relatorio = f"RAM purgada por alta utilização ({mem.percent}%): {res['mb_liberados']} MB liberados"
-                    _log.info(self._ultimo_relatorio)
+                self._ultimo_relatorio = f"Uso elevado de RAM detectado ({mem.percent}%); purga aguarda confirmação."
+                _log.info(self._ultimo_relatorio)
         except Exception as e:
             _log.warning("Erro na rotina de RAM: %s", e)
 
     def _loop(self):
         """Loop principal do worker com leitura única de config e espera adaptativa."""
         while not self._parar_evento.is_set():
-            if not seguranca.modo_admin_ativo("bloco2"):
+            if not self._pode_monitorar():
                 self._parar_evento.wait(timeout=5.0)
                 continue
 

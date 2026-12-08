@@ -53,5 +53,5 @@ test('bate-papo: limpar a sessão passa pela ponte segura', async () => {
   assert.match(real, /clearConversation\(\) \{ return this\.bridge\.clearConversation\(\); \}/);
   assert.match(preload, /clearConversation: \(\) => ipcRenderer\.invoke\('api:conversation-clear'\)/);
   assert.match(main, /'api:conversation-clear': \(\) => api\.clearConversation\(\)/);
-  assert.match(api, /clearConversation: \(\) => request\('POST', '\/conversation\/clear', \{\}\)/);
+  assert.match(api, /clearConversation: \(\) => request\('POST', '\/conversation\/clear', \{\}, CONFIRMABLE_TIMEOUT_MS\)/);
 });

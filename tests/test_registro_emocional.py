@@ -90,6 +90,7 @@ class IntegracaoCerebroTests(unittest.TestCase):
         with patch.object(cerebro, "_stream_frases", return_value=iter(frases)), \
                 patch.object(cerebro, "_system", lambda: "sys"), \
                 patch.object(cerebro, "_provedor_para_stream", lambda: "gemini"), \
+                patch.object(cerebro.personalidade, "filtrar_servilismo", side_effect=lambda t: t), \
                 patch.object(cerebro.memoria, "historico", lambda _n: []), \
                 patch.object(cerebro.memoria, "salvar_msg"), \
                 patch.object(cerebro.seguranca, "parada", SimpleNamespace(clear=lambda: None)), \
@@ -145,10 +146,12 @@ class IntegracaoCerebroTests(unittest.TestCase):
             registro = "lamento"
 
         partes = Partes(["Lamento, senhor.", "Vamos vender mais."])
+        import personalidade
         with patch.object(voz, "_sintetizar", sintetizar), \
                 patch.object(voz, "_tocar", lambda *_a: None), \
                 patch.object(voz, "glob"), \
-                patch.object(voz.time, "sleep", lambda *_a: None):
+                patch.object(voz.time, "sleep", lambda *_a: None), \
+                patch.object(personalidade, "filtrar_servilismo", lambda t, *_a, **_k: t):
             voz.falar_partes(partes, eco=0)
 
         self.assertEqual([t for t, _ in vistos], ["Lamento, senhor.", "Vamos vender mais."])

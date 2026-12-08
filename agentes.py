@@ -547,12 +547,38 @@ def executar_lote_pdfs(
     *,
     pasta: str = "~/Downloads",
     aplicar: bool = False,
+    confirmar: Callable | None = None,
+    origem: str = "sistema",
     progresso_cb: Callable[[str, int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     organizar_fn: Callable | None = None,
 ) -> dict:
     """Executa lote de PDFs em segundo plano (prévia para aprovação quando aplicar=False)."""
     perfil = PERFIS["lote_pdfs"]
+    if aplicar:
+        import seguranca
+        cls = seguranca.Classificacao(
+            seguranca.ALTO,
+            "disco.lote_pdfs",
+            False,
+            resumo=f"aplicar renomeação em lote de PDFs em {pasta}",
+        )
+        ok_auth, _ = seguranca.exigir_autorizacao(
+            cls,
+            "executar_lote_pdfs",
+            {"pasta": str(pasta), "aplicar": True},
+            confirmar=confirmar,
+            origem=origem,
+        )
+        if not ok_auth:
+            return {
+                "ok": False,
+                "cancelada": True,
+                "perfil": perfil.id,
+                "resumo": "AÇÃO NEGADA: renomeação em lote de PDFs requer confirmação explícita.",
+                "relatorio_md": "# Lote de PDFs\n\nAção bloqueada por ausência de confirmação explícita.",
+                "fontes": [],
+            }
     _reportar(progresso_cb, f"Analisando PDFs em {pasta}", 1, 2)
     if _cancelado(cancel_event):
         return {"ok": False, "cancelada": True, "resumo": "Lote de PDFs cancelado."}
@@ -613,18 +639,37 @@ def executar_mini_app(
     objetivo: str,
     *,
     params: dict | None = None,
+    confirmar: Callable | None = None,
+    origem: str = "sistema",
     progresso_cb: Callable[[str, int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict:
     """Constroi e publica um Mini-App progressivo no palco e no sandbox local efêmero."""
     import mini_app_sandbox
     import palco
+    import seguranca
 
     perfil = PERFIS["mini_app"]
     cfg = dict(params or {})
     title = str(cfg.get("title") or objetivo or "Mini-App ULTRON").strip()[:120]
     source_code = str(cfg.get("source_code") or "")
     requer_aprovacao = bool(cfg.get("requer_aprovacao", False))
+    if not requer_aprovacao and origem not in ("mobile", "sandbox_aprovado"):
+        cls = seguranca.Classificacao(
+            seguranca.ALTO,
+            "mini_app.sandbox",
+            False,
+            resumo=f"publicar mini-app '{title}' no sandbox local",
+        )
+        ok_auth, _ = seguranca.exigir_autorizacao(
+            cls,
+            "executar_mini_app",
+            {"title": title},
+            confirmar=confirmar,
+            origem=origem,
+        )
+        if not ok_auth:
+            requer_aprovacao = True
 
     _reportar(progresso_cb, f"Estruturando mini-app '{title}'", 1, 3)
     res_palco = palco.atualizar_mini_app(None, title, etapa="1/3 · Estrutura inicial", codigo_parcial=source_code[:2000], concluido=False)
@@ -726,6 +771,8 @@ def executar_perfil(
             objetivo,
             pasta=str(cfg.get("pasta") or "~/Downloads"),
             aplicar=bool(cfg.get("aplicar", False)),
+            confirmar=cfg.get("_confirmar"),
+            origem=str(cfg.get("_origem") or "sistema"),
             progresso_cb=progresso_cb,
             cancel_event=cancel_event,
         )
@@ -733,6 +780,8 @@ def executar_perfil(
         return executar_mini_app(
             objetivo,
             params=cfg,
+            confirmar=cfg.get("_confirmar"),
+            origem=str(cfg.get("_origem") or "sistema"),
             progresso_cb=progresso_cb,
             cancel_event=cancel_event,
         )

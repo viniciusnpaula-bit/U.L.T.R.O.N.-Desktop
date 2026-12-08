@@ -9,7 +9,7 @@
 <link rel="icon" type="image/png" href="icons/ULTRON-Logo.png"><link rel="stylesheet" href="style.css">
 <script src="zoom-lock.js"></script>
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: ultron-palco: https: http:; media-src 'self' ultron-palco: https: http:; frame-src 'self' ultron-palco: https: http:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
-<meta name="ultron-version" content="3.1.0">
+<meta name="ultron-version" content="3.5.0">
 </head>
 <body>
 <canvas id="field" aria-hidden="true"></canvas>
@@ -43,7 +43,7 @@
       <span class="signal signal-admin" id="signalAdmin" title="Modo Administrador Elevado" hidden><i class="led"></i><span>modo</span><b id="signalAdminText">admin</b></span>
     </div>
     <div class="clock"><b id="clockTime">--:--</b><span id="clockDate">--</span></div>
-    <button class="ghost tiny" id="pairPhoneButton" data-state="off" title="Conectar o aplicativo ULTRON do celular via QR Code" aria-label="Parear celular">parear celular</button>
+    <button class="ghost tiny" id="pairPhoneButton" data-state="off" title="Conectar o aplicativo do celular via QR Code" aria-label="Parear celular">parear celular</button>
     <button class="ghost tiny" id="sessionButton" data-state="off" title="Sessão local: bloqueado" aria-label="Sessão local">bloqueado</button>
     <button class="ghost icon" id="toggleChat" aria-expanded="true" aria-controls="drawerChat" aria-label="Abrir ou recolher o bate-papo" title="Recolher bate-papo (Ctrl+1)">
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="7.5" height="15" rx="2"/><path d="M15 8.5h5M15 12h5M15 15.5h3"/></svg>
@@ -55,6 +55,10 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h5.2M15.8 7.5H20M4 12h8.2M16.8 12H20M4 16.5h3.2M13.8 16.5H20"/><circle cx="12.5" cy="7.5" r="1.9"/><circle cx="14.5" cy="12" r="1.9"/><circle cx="11.5" cy="16.5" r="1.9"/></svg>
     </button>
   </header>
+  <div class="diag-banner" id="diagnosticBanner" role="status" aria-live="polite" hidden>
+    <span class="diag-banner-text" id="diagnosticBannerText">Modo de Diagnóstico ativo — comandos locais operacionais; configure uma chave para IA conversacional.</span>
+    <button type="button" class="ghost tiny" id="diagnosticConfigureBtn">Configurar IA</button>
+  </div>
 
   <!-- ── corpo: docks + câmara ────────────────────────────────────────── -->
   <main class="arena">
@@ -98,6 +102,7 @@
             <span class="eyebrow" id="palcoKind">palco</span>
             <h2 id="palcoTitle">--</h2>
           </div>
+          <nav class="palco-tabs" id="palcoTabs" aria-label="Abas do palco" hidden></nav>
           <div class="palco-actions">
             <button type="button" class="ghost tiny" id="palcoSound" hidden aria-pressed="false" title="Ligar o som do vídeo">som</button>
             <button type="button" class="ghost tiny" id="palcoExternal" hidden>abrir no navegador</button>
@@ -221,15 +226,26 @@
       <div class="dock-popover-list" id="dockHistoryClosed"></div>
     </section>
 
-    <section class="dock-popover" id="dockMediaPopover" aria-label="Controle rápido de mídia" hidden>
-      <div class="dock-popover-head"><strong>Mídia do sistema</strong></div>
-      <div class="dock-media-controls">
-        <button type="button" class="ghost tiny" id="dockMediaPrev" aria-label="Faixa anterior">⏮</button>
-        <button type="button" class="ghost tiny" id="dockMediaPlay" aria-label="Tocar ou pausar">⏯</button>
-        <button type="button" class="ghost tiny" id="dockMediaNext" aria-label="Próxima faixa">⏭</button>
-        <button type="button" class="ghost tiny" id="dockMediaVolDown" aria-label="Diminuir volume">🔉</button>
-        <button type="button" class="ghost tiny" id="dockMediaVolUp" aria-label="Aumentar volume">🔊</button>
-        <button type="button" class="ghost tiny" id="dockMediaMute" aria-label="Silenciar mídia">🔇</button>
+    <section class="dock-popover dock-popover-media" id="dockMediaPopover" aria-label="Controle rápido de mídia" hidden>
+      <div class="dock-media-header">
+        <div class="dock-media-meta-row">
+          <img class="dock-media-cover" id="dockMediaCover" alt="Capa da mídia" hidden>
+          <div class="dock-media-text">
+            <span class="dock-media-eyebrow">Mídia do sistema</span>
+            <strong class="dock-media-track" id="dockMediaTrack">Sessão de mídia</strong>
+            <span class="dock-media-artist" id="dockMediaArtist" hidden></span>
+          </div>
+        </div>
+      </div>
+      <div class="dock-media-transport">
+        <button type="button" class="ghost tiny dock-media-btn" id="dockMediaPrev" aria-label="Faixa anterior"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 20 9 12l10-8v16Z"/><path d="M5 19V5"/></svg></button>
+        <button type="button" class="ghost dock-media-play" id="dockMediaPlay" aria-label="Tocar ou pausar"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 14 8-14 8V4Z"/></svg></button>
+        <button type="button" class="ghost tiny dock-media-btn" id="dockMediaNext" aria-label="Próxima faixa"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 4 10 8-10 8V4Z"/><path d="M19 5v14"/></svg></button>
+      </div>
+      <div class="dock-media-vol-row">
+        <button type="button" class="ghost tiny dock-media-mute" id="dockMediaMute" aria-label="Silenciar mídia"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></svg></button>
+        <input type="range" class="vol-slider" id="dockMediaVolume" min="0" max="100" value="50" aria-label="Volume do sistema">
+        <span class="dock-media-vol-pct" id="dockMediaVolPct">50%</span>
       </div>
     </section>
 
@@ -644,10 +660,31 @@
           <option value="60">A cada 60 segundos</option>
         </select>
       </div>
+      <div class="island-mode-row">
+        <label for="settingsPrimaryProvider">provedor primário de IA</label>
+        <select id="settingsPrimaryProvider" title="Provedor principal usado pelas respostas em nuvem">
+          <option value="gemini">Gemini</option>
+          <option value="groq">Groq</option>
+          <option value="nvidia">NVIDIA Build</option>
+          <option value="openai">OpenAI</option>
+          <option value="openrouter">OpenRouter</option>
+          <option value="mistral">Mistral</option>
+          <option value="deepseek">DeepSeek</option>
+          <option value="cerebras">Cerebras</option>
+          <option value="together">Together AI</option>
+          <option value="xai">xAI</option>
+        </select>
+      </div>
+      <div class="field-row" id="settingsPinRow">
+        <input id="settingsPinCurrent" type="password" autocomplete="off" placeholder="PIN atual (se houver)">
+        <input id="settingsPinNew" type="password" autocomplete="off" placeholder="Novo PIN (6+ caracteres)">
+        <button type="button" class="ghost" id="settingsPinSave">atualizar PIN</button>
+      </div>
       <div class="canal-actions">
         <button class="ghost" id="autostartToggle" role="switch" aria-checked="false" title="Iniciar o ULTRON automaticamente junto com o Windows">iniciar com o Windows: desligado</button>
         <button class="ghost" id="testConnection">verificar conexão</button>
         <button class="ghost" id="toggleHud" title="Mostrar ou ocultar Dynamic Island">dynamic island</button>
+        <button type="button" class="ghost" id="settingsReopenOnboarding">reabrir assistente de configuração</button>
       </div>
       <div class="canal-danger-zone">
         <button class="danger" id="emergencyStopButton">parada de emergência</button>
@@ -663,7 +700,7 @@
       <button class="ghost" id="updateRollback" hidden title="Voltar para a versão anterior">desfazer</button>
     </div>
     <div class="update-progress" id="updateProgress" hidden><i id="updateProgressBar"></i></div>
-    <p class="update-line" id="updateLine" role="status" aria-live="polite">versão <b id="updateVersion">3.1.0</b> · <span id="updateState">não verificado</span></p>
+    <p class="update-line" id="updateLine" role="status" aria-live="polite">versão <b id="updateVersion">3.5.0</b> · <span id="updateState">não verificado</span></p>
     <p class="update-notes" id="updateNotes" hidden></p>
     <span class="update-note">Minimizar ou fechar envia o ULTRON para a Dynamic Island no topo da tela.</span>
   </footer>
@@ -816,16 +853,17 @@
     </div>
     <div class="mobile-pair-qr-box" id="mobilePairQrBox" hidden>
       <div class="mobile-pair-qr-frame">
-        <img id="mobilePairQrImg" alt="QR Code de pareamento do U.L.T.R.O.N.">
+        <img id="mobilePairQrImg" alt="QR Code de pareamento">
       </div>
       <ol class="mobile-pair-steps">
         <li>Conecte o celular e o PC no mesmo Wi-Fi ou na mesma rede Tailscale.</li>
-        <li>Abra o <b>U.L.T.R.O.N.</b> no celular e escaneie este QR Code.</li>
+        <li>Abra o <b id="mobilePairAppName">núcleo</b> no celular e escaneie este QR Code.</li>
         <li>A conexão segura HMAC é ativada e persistida entre reinícios.</li>
       </ol>
     </div>
     <div class="mobile-pair-firewall" id="mobilePairFirewall" hidden>
       <span id="mobilePairFirewallText">--</span>
+      <button type="button" class="solid tiny" id="mobilePairConfigureFirewall" hidden>liberar firewall</button>
       <button type="button" class="ghost tiny" id="mobilePairCopyFirewall" hidden>copiar regra</button>
     </div>
     <details class="mobile-pair-manual" id="mobilePairManual" hidden>
@@ -846,6 +884,20 @@
 
 <div class="nexus-overlay" id="nexusBackupOverlay" aria-live="assertive" hidden>
   <div class="nexus-terminal" id="nexusTerminalLines"></div>
+</div>
+
+<div class="onboarding-overlay" id="onboardingOverlay" role="dialog" aria-modal="true" aria-labelledby="onboardingStepTitle" hidden>
+  <section class="onboarding-card">
+    <header class="onboarding-head">
+      <div>
+        <span class="onboarding-badge" id="onboardingStepBadge">ETAPA 01 / 07</span>
+        <h2 id="onboardingStepTitle">Boas-vindas e Identidade</h2>
+      </div>
+      <button type="button" class="ghost tiny" id="onboardingCloseBtn" aria-label="Fechar assistente">fechar</button>
+    </header>
+    <div class="onboarding-progress" id="onboardingProgress" aria-hidden="true"></div>
+    <div class="onboarding-body" id="onboardingBody"></div>
+  </section>
 </div>
 <div class="fusion-overlay" id="visionFusionOverlay" hidden></div>
 

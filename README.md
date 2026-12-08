@@ -6,36 +6,31 @@ toda ação sensível passa por confirmação e, nas críticas, por PIN.
 Interface 2.0: uma câmara com o núcleo animado no centro, o bate-papo (voz e texto) à esquerda,
 os eventos à direita e uma única linha de comando.
 
-## Instalar
+## Instalar (Windows x64 Autocontido)
 
-1. Python 3.12+ (64 bits) e Node.js LTS instalados.
-2. Baixe o ZIP do [último Release](../../releases/latest) e extraia para uma pasta simples,
-   por exemplo `C:\ultron`.
-3. Execute **`ULTRON-Setup.exe`**. Não precisa de administrador.
+O U.L.T.R.O.N. Desktop v3.1+ é distribuído de forma autocontida — **não requer Python, Node.js ou terminal** na máquina de destino:
 
-O instalador confere a pasta antes de mexer em qualquer coisa, cria o ambiente Python
-isolado, instala o Electron, cria o atalho e verifica tudo no final. Rodar de novo
-**repara** sem reinstalar tudo. Log em `logs\setup.log`.
+1. **Instalador por usuário (recomendado):** baixe e execute `ULTRON-Desktop-v<VERSÃO>-win-x64-Setup.exe` (duplo clique, sem exigir administrador).
+2. **Pacote Portátil:** baixe e extraia `ULTRON-Desktop-v<VERSÃO>-win-x64-Portable.zip` (inclui marcador `.portable` e dados locais na própria pasta) e execute `ULTRON.exe`.
 
-Para remover: `ULTRON-Setup.exe --uninstall` (mantém suas chaves e a memória).
-Diagnóstico sem abrir o painel: `ULTRON.exe --diagnostico`.
+Para remover a versão instalada: utilize **Aplicativos instalados** no Windows (`Configurações`) ou o desinstalador no diretório de instalação (dados em `%LOCALAPPDATA%\ULTRON` e `%APPDATA%\ULTRON` são preservados).
+Diagnóstico rápido via linha de comando opcional: `ULTRON.exe --doctor`.
 
-## Primeiro uso
+## Primeiro uso (Assistente Gráfico & Modo de Diagnóstico)
 
-O instalador cria o `.env`. Cole uma chave de IA — a do
-[Gemini](https://aistudio.google.com/apikey) é gratuita:
+Na primeira abertura, o **Assistente de Configuração em 7 etapas** guia toda a configuração diretamente pela interface (zero edição manual de `.env`):
 
-```ini
-GEMINI_API_KEY=
-PROVEDORES=groq,gemini,nvidia,openai,openrouter,mistral,deepseek,cerebras,together,xai
-```
+1. **Boas-vindas:** identificação do produto e armazenamento seguro Windows DPAPI.
+2. **Provedor de IA e Chave:** seleção do provedor primário (Gemini, Groq, NVIDIA, OpenAI, OpenRouter, Mistral, DeepSeek, Cerebras, Together AI ou xAI) e gravação cifrada no **Cofre DPAPI + AES-256-GCM** (chaves nunca aparecem por completo na UI nem nos logs).
+3. **Teste real de IA:** chamada mínima real com medição de latência em ms.
+4. **Microfone e Áudio:** seleção do dispositivo, leitura RMS ao vivo e fallback para **Modo Texto**.
+5. **Windows Hello ou PIN:** criação de PIN armazenado como hash **PBKDF2-SHA256** no Cofre DPAPI.
+6. **Diagnóstico:** distinção objetiva entre componentes essenciais e integrações opcionais (Obsidian Vault, Spotify, Telegram, Ponte Mobile LAN/Tailscale).
+7. **Primeiro comando:** validação do fluxo completo e entrada no ambiente principal.
 
-Depois de abrir, outras plataformas podem ser adicionadas em **Ajustes › Chaves de
-API**: OpenAI, OpenRouter, Mistral, DeepSeek, Cerebras, Together AI e xAI (Grok),
-cada uma com o link oficial para criar a chave.
+Caso não tenha uma chave de IA disponível no momento, o aplicativo abre normalmente em **Modo de Diagnóstico** com banner explícito: comandos locais *Fast-Path* funcionam normalmente e nenhuma resposta de IA é simulada. Você pode alterar chaves, provedor primário, PIN, microfone ou reabrir o assistente a qualquer momento em **Ajustes**.
 
-Sem chave o ULTRON avisa e não inicia; configure pelo menos uma no `.env`.
-Diga **“Ei, Ultron”** seguido do comando.
+Diga **“Ei, Ultron”** seguido do comando — ou digite na barra inferior.
 
 ## Palco
 

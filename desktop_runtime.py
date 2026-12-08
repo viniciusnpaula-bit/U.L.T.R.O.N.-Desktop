@@ -1,6 +1,7 @@
 """Lifecycle and request coordination for the local Desktop panel."""
 from __future__ import annotations
 
+import hmac
 import importlib
 import inspect
 import json
@@ -12,11 +13,13 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from microphone_devices import enumerate_input_devices
 
 import config
+import seguranca as _seguranca_politica
 import sessao
 
 # Limite de falhas de PIN e janela de espera (persistidos em dados/sessao.json).
@@ -273,12 +276,23 @@ class IslandEventBus:
         return envelope
 
 
+_ACOES_SETUP_INICIAL = frozenset({
+    "onboarding.provider",
+    "onboarding.pin",
+    "onboarding.test_ai",
+    "onboarding.complete",
+    "microphone.select",
+    "microphone.test",
+    "voz.testar",
+})
+
+
 class DesktopRuntime:
     """Runs one core voice loop and serializes Desktop commands through the core."""
 
     def __init__(self, start_voice: bool = True, stop_event: threading.Event | None = None):
         self.start_voice = start_voice
-        self._events: queue.Queue[dict] = queue.Queue()
+        self._events: queue.Queue[dict] = queue.Queue(maxsize=256)
         self._commands: queue.Queue[tuple[str, str, str] | None] = queue.Queue()
         self._workflow_pending: dict[str, str] = {}
         self._workflow_lock = threading.Lock()
@@ -347,12 +361,91 @@ class DesktopRuntime:
         self._last_status_pushed: dict | None = None
         self._last_badges_pushed: dict | None = None
         self._last_telemetry_push_ts: float = 0.0
+        self._media_listener = None
+        self._last_media_live: dict | None = None
+        import keep_awake
+        self._keep_awake = keep_awake.KeepAwakeController()
+        self._last_live_activity_sig: tuple | None = None
+        self._last_mobile_connected: bool | None = None
+        self._active_notice_keys: set[str] = set()
+        self._notices_lock = threading.Lock()
+        self._onboarding_legacy_checked = False
+
+    def _obter_seguranca(self):
+        for cand in (getattr(self, "_security", None), sys.modules.get("seguranca")):
+            if (
+                cand is not None
+                and hasattr(cand, "classificar_acao_runtime")
+                and hasattr(cand, "autorizar_escopo")
+                and hasattr(cand, "escopo_sistema")
+            ):
+                return cand
+        return _seguranca_politica
+
+    def _autorizar_operacao(
+        self,
+        acao: str,
+        *,
+        args_meta: dict | None = None,
+        contexto: dict | None = None,
+        origem: str = "desktop",
+        permitir_setup: bool = False,
+        derivar: frozenset[str] = frozenset(),
+    ):
+        sec = self._obter_seguranca()
+        ctx = dict(contexto or {})
+        if permitir_setup is True and acao in _ACOES_SETUP_INICIAL:
+            try:
+                ctx["contexto_setup"] = bool(self.onboarding_open_for_setup())
+            except Exception:
+                ctx["contexto_setup"] = False
+        else:
+            ctx["contexto_setup"] = False
+        cls = sec.classificar_acao_runtime(acao, ctx)
+        if hasattr(self, "_events") or "_confirmar" in getattr(self, "__dict__", {}):
+            confirmar = getattr(self, "_confirmar", None)
+        else:
+            confirmar = None
+        return sec.autorizar_escopo(
+            cls,
+            acao,
+            args=(args_meta or {}),
+            confirmar=confirmar,
+            origem=origem,
+            derivar=derivar,
+        )
+
+    def _cancelar_confirmacoes_pendentes(self) -> None:
+        if not hasattr(self, "_pending_lock"):
+            self._pending_lock = threading.Lock()
+        if not hasattr(self, "_pending"):
+            self._pending = {}
+        with self._pending_lock:
+            for req in self._pending.values():
+                req["approved"] = False
+                req["pin"] = None
+                req["expired"] = True
+                req["consumed"] = True
+                ev = req.get("event")
+                if ev is not None:
+                    ev.set()
+            self._pending.clear()
 
     def _emit_event(self, event: dict, *, legacy: bool = True) -> None:
         if not isinstance(event, dict):
             return
         if legacy and hasattr(self, "_events"):
-            self._events.put(event)
+            try:
+                self._events.put_nowait(event)
+            except queue.Full:
+                try:
+                    self._events.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._events.put_nowait(event)
+                except queue.Full:
+                    pass
         ev_type = str(event.get("type") or "").strip()
         bus = getattr(self, "_event_bus", None)
         if ev_type and bus is not None:
@@ -397,37 +490,41 @@ class DesktopRuntime:
         main_visible: bool | None = None,
         client_pid: int | None = None,
     ) -> dict:
-        if client_pid is not None:
-            self.register_client_pid(client_pid)
-        with self._island_visibility_lock:
-            self._island_visible = bool(visible)
-            self._island_expanded = bool(expanded)
-            if main_visible is not None:
-                self._main_visible = bool(main_visible)
-            cur_visible = self._island_visible
-            cur_expanded = self._island_expanded
-            cur_main = self._main_visible
-            fullscreen = bool(self._last_fullscreen_state)
-        telemetry_active = bool((cur_main or cur_visible) and not fullscreen)
-        state_name = self._lifecycle_state_name(fullscreen, cur_visible, cur_expanded)
-        self._event_bus.publish(
-            "island:lifecycle",
-            {
-                "state": state_name,
-                "fullscreen": fullscreen,
+        with self._autorizar_operacao(
+            "island.visibility",
+            args_meta={"visible": bool(visible), "expanded": bool(expanded)},
+        ):
+            if client_pid is not None:
+                self.register_client_pid(client_pid)
+            with self._island_visibility_lock:
+                self._island_visible = bool(visible)
+                self._island_expanded = bool(expanded)
+                if main_visible is not None:
+                    self._main_visible = bool(main_visible)
+                cur_visible = self._island_visible
+                cur_expanded = self._island_expanded
+                cur_main = self._main_visible
+                fullscreen = bool(self._last_fullscreen_state)
+            telemetry_active = bool((cur_main or cur_visible) and not fullscreen)
+            state_name = self._lifecycle_state_name(fullscreen, cur_visible, cur_expanded)
+            self._event_bus.publish(
+                "island:lifecycle",
+                {
+                    "state": state_name,
+                    "fullscreen": fullscreen,
+                    "visible": cur_visible,
+                    "expanded": cur_expanded,
+                    "main_visible": cur_main,
+                    "reason": "visibility_update",
+                },
+            )
+            return {
                 "visible": cur_visible,
                 "expanded": cur_expanded,
                 "main_visible": cur_main,
-                "reason": "visibility_update",
-            },
-        )
-        return {
-            "visible": cur_visible,
-            "expanded": cur_expanded,
-            "main_visible": cur_main,
-            "fullscreen": fullscreen,
-            "telemetry_active": telemetry_active,
-        }
+                "fullscreen": fullscreen,
+                "telemetry_active": telemetry_active,
+            }
 
     def _cached_disk_percent(self, psutil_mod) -> float | None:
         agora = time.monotonic()
@@ -466,9 +563,12 @@ class DesktopRuntime:
                 pass
             try:
                 import midia_windows
+                self._media_listener = self._on_media_update
+                if hasattr(midia_windows, "registrar_ouvinte"):
+                    midia_windows.registrar_ouvinte(self._media_listener)
                 midia_windows.iniciar_monitor()
             except Exception:
-                pass
+                self._media_listener = None
             self._main.pausado.clear()
             self._shutdown_requested = False
             self._voice_state = "iniciando" if self.start_voice else "desativado"
@@ -583,29 +683,31 @@ class DesktopRuntime:
 
     def _verificar_inatividade(self) -> bool:
         """Bloqueia a sessão se passou do limite. True quando acabou de bloquear."""
-        limite = self._inatividade_limite()
-        if limite <= 0:
-            return False
-        estado = sessao.estado()
-        if not estado.get("desbloqueada"):
-            return False
-        agora = time.time()
-        desde = estado.get("ultima_atividade") or estado.get("desde") or 0.0
-        inativo_sessao = max(0.0, agora - desde)
-        inativo_pc = self._segundos_inatividade_windows()
-        if inativo_pc is not None and inativo_pc < inativo_sessao:
-            if inativo_pc < limite:
-                sessao.tocar()
+        with self._obter_seguranca().escopo_sistema("monitoring_readonly"):
+            limite = self._inatividade_limite()
+            if limite <= 0:
                 return False
-            inativo_efetivo = inativo_pc
-        else:
-            inativo_efetivo = inativo_sessao
-        if inativo_efetivo < limite:
-            return False
-        sessao.bloquear()
-        self._log_seg("lock", "ALLOW", "inactivity_timeout")
-        self._emit_event({"type": "session_locked", "motivo": "inatividade"})
-        return True
+            estado = sessao.estado()
+            if not estado.get("desbloqueada"):
+                return False
+            agora = time.time()
+            desde = estado.get("ultima_atividade") or estado.get("desde") or 0.0
+            inativo_sessao = max(0.0, agora - desde)
+            inativo_pc = self._segundos_inatividade_windows()
+            if inativo_pc is not None and inativo_pc < inativo_sessao:
+                if inativo_pc < limite:
+                    sessao.tocar()
+                    return False
+                inativo_efetivo = inativo_pc
+            else:
+                inativo_efetivo = inativo_sessao
+            if inativo_efetivo < limite:
+                return False
+            sessao.bloquear()
+            self._cancelar_confirmacoes_pendentes()
+            self._log_seg("lock", "ALLOW", "inactivity_timeout")
+            self._emit_event({"type": "session_locked", "motivo": "inatividade"})
+            return True
 
     def _session_monitor(self) -> None:
         while not self._stop.wait(5.0):
@@ -687,17 +789,19 @@ class DesktopRuntime:
 
     def voz_salvar(self, valores: dict) -> dict:
         import voz
-        salvo = voz.salvar_preferencias(valores or {})
-        if salvo.get("modo") == "classico":
-            try:
-                import voz_live
-                voz_live.parar_sessao_live_ativa()
-            except Exception:
-                pass
-        afe = getattr(self._ouvido, "afe", None)
-        if afe is not None and hasattr(afe, "definir_barge_in_livre") and isinstance(salvo.get("barge_in_livre"), bool):
-            afe.definir_barge_in_livre(salvo["barge_in_livre"])
-        return salvo
+        campos = sorted(str(k) for k in (valores or {}))[:20] if isinstance(valores, dict) else []
+        with self._autorizar_operacao("voz.config", args_meta={"campos": campos}):
+            salvo = voz.salvar_preferencias(valores or {})
+            if salvo.get("modo") == "classico":
+                try:
+                    import voz_live
+                    voz_live.parar_sessao_live_ativa()
+                except Exception:
+                    pass
+            afe = getattr(self._ouvido, "afe", None)
+            if afe is not None and hasattr(afe, "definir_barge_in_livre") and isinstance(salvo.get("barge_in_livre"), bool):
+                afe.definir_barge_in_livre(salvo["barge_in_livre"])
+            return salvo
 
     def _on_task_update(self, tarefa: dict) -> None:
         self._emit_event({"type": "task_update", "tarefa": dict(tarefa)})
@@ -717,14 +821,15 @@ class DesktopRuntime:
 
     def tarefa_cancelar(self, task_id: str) -> dict:
         import tarefas_longas
-        cancelada = tarefas_longas.cancelar(task_id)
-        return {
-            "cancelada": cancelada,
-            "tarefas": tarefas_longas.listar(),
-            "ativas": tarefas_longas.ativas_count(),
-            "aguardando_aprovacao": tarefas_longas.pendentes_aprovacao_count(),
-            "ledger": tarefas_longas.ledger(),
-        }
+        with self._autorizar_operacao("tarefa.cancelar", args_meta={"id": str(task_id)}):
+            cancelada = tarefas_longas.cancelar(task_id)
+            return {
+                "cancelada": cancelada,
+                "tarefas": tarefas_longas.listar(),
+                "ativas": tarefas_longas.ativas_count(),
+                "aguardando_aprovacao": tarefas_longas.pendentes_aprovacao_count(),
+                "ledger": tarefas_longas.ledger(),
+            }
 
     def tarefa_aprovar(self, task_id: str, aprovada: bool) -> dict:
         import sessao
@@ -732,15 +837,20 @@ class DesktopRuntime:
         st = sessao.estado()
         if aprovada and not bool(st.get("desbloqueada")):
             raise PermissionError("Sessão bloqueada: desbloqueie com Windows Hello ou PIN para aprovar.")
-        metodo = str(st.get("metodo") or "pin")
-        resolvida = tarefas_longas.resolver_aprovacao(task_id, bool(aprovada), metodo=metodo)
-        return {
-            "tarefa": resolvida,
-            "tarefas": tarefas_longas.listar(),
-            "ativas": tarefas_longas.ativas_count(),
-            "aguardando_aprovacao": tarefas_longas.pendentes_aprovacao_count(),
-            "ledger": tarefas_longas.ledger(),
-        }
+        with self._autorizar_operacao(
+            "tarefa.aprovar",
+            args_meta={"id": str(task_id), "aprovada": bool(aprovada)},
+            contexto={"aprovada": bool(aprovada)},
+        ):
+            metodo = str(st.get("metodo") or "pin")
+            resolvida = tarefas_longas.resolver_aprovacao(task_id, bool(aprovada), metodo=metodo)
+            return {
+                "tarefa": resolvida,
+                "tarefas": tarefas_longas.listar(),
+                "ativas": tarefas_longas.ativas_count(),
+                "aguardando_aprovacao": tarefas_longas.pendentes_aprovacao_count(),
+                "ledger": tarefas_longas.ledger(),
+            }
 
     def telemetria_resumo(self, dias: int = 7) -> dict:
         import telemetria
@@ -751,21 +861,43 @@ class DesktopRuntime:
 
     def voz_restaurar(self) -> dict:
         import voz
-        return voz.restaurar_preferencias()
+        with self._autorizar_operacao("voz.restaurar"):
+            return voz.restaurar_preferencias()
 
     def voz_testar(self, texto: str = "") -> dict:
         """Fala uma frase curta. Avisa que o áudio sai pelo PC, não para a nuvem."""
         import voz
-        frase = (texto or "").strip()[:120] or "Ultrason, teste de voz concluído."
-        resultado = voz.testar_voz(frase)
-        resultado["aviso"] = "O texto é enviado ao serviço de voz (Edge TTS) só para gerar o áudio."
-        return resultado
+        with self._autorizar_operacao(
+            "voz.testar",
+            args_meta={"tamanho": len(str(texto or ""))},
+            permitir_setup=True,
+        ):
+            frase = (texto or "").strip()[:120] or "U.L.T.R.O.N., teste de voz concluído."
+            resultado = voz.testar_voz(frase)
+            resultado["aviso"] = "O texto é enviado ao serviço de voz (Edge TTS) só para gerar o áudio."
+            return resultado
 
     def microfone_testar(self) -> dict:
         import voz
-        resultado = voz.testar_microfone(1.2)
-        resultado["aviso"] = "O teste só mede o nível local; nada é gravado nem enviado."
-        return resultado
+        with self._autorizar_operacao("microphone.test", permitir_setup=True):
+            resultado = dict(voz.testar_microfone(1.2) or {})
+            nivel = float(resultado.get("nivel") or 0.0)
+            if not resultado.get("capturando", True) or nivel < 0.005:
+                qualidade = "sem_sinal"
+                ok = False
+            elif nivel < 0.02:
+                qualidade = "baixo"
+                ok = True
+            elif nivel <= 0.65:
+                qualidade = "bom"
+                ok = True
+            else:
+                qualidade = "alto"
+                ok = True
+            resultado.setdefault("qualidade", qualidade)
+            resultado["ok"] = bool(resultado.get("ok", ok))
+            resultado["aviso"] = "O teste só mede o nível RMS local; nada é gravado nem enviado."
+            return resultado
 
     # ---- cofre de credenciais
     def cofre_status(self) -> dict:
@@ -774,30 +906,33 @@ class DesktopRuntime:
 
     def cofre_guardar(self, nome: str, valor: str) -> dict:
         import cofre
-        cofre.guardar(nome, valor)
-        return cofre.status()
+        with self._autorizar_operacao("cofre.guardar", args_meta={"nome": str(nome)}):
+            cofre.guardar(nome, valor)
+            return cofre.status()
 
     def cofre_remover(self, nome: str) -> dict:
         import cofre
-        cofre.remover(nome)
-        return cofre.status()
+        with self._autorizar_operacao("cofre.remover", args_meta={"nome": str(nome)}):
+            cofre.remover(nome)
+            return cofre.status()
 
     def cofre_testar(self, nome: str) -> dict:
         """Testa a chave fazendo uma chamada mínima ao provedor (sem gastar tokens)."""
         import cofre, config
         if nome not in cofre.PROVEDORES:
             raise ValueError("Só provedores de IA podem ser testados aqui.")
-        chave = cofre.obter(nome) or config.CHAVES.get(nome, "")
-        if not chave:
-            return {"ok": False, "mensagem": f"{nome}: nenhuma chave configurada."}
-        try:
-            from openai import OpenAI
-            cliente = OpenAI(api_key=chave, base_url=config.URLS[nome], timeout=15)
-            modelos = [m.id for m in cliente.models.list().data][:3]
-            return {"ok": True, "mensagem": f"{nome}: chave aceita ({len(modelos)} modelo(s) visíveis)."}
-        except Exception as erro:
-            nome_erro = type(erro).__name__
-            return {"ok": False, "mensagem": f"{nome}: a chave foi recusada ou a rede falhou ({nome_erro})."}
+        with self._autorizar_operacao("cofre.testar", args_meta={"nome": str(nome)}):
+            chave = cofre.obter(nome) or config.CHAVES.get(nome, "")
+            if not chave:
+                return {"ok": False, "mensagem": f"{nome}: nenhuma chave configurada."}
+            try:
+                from openai import OpenAI
+                cliente = OpenAI(api_key=chave, base_url=config.URLS[nome], timeout=15)
+                modelos = [m.id for m in cliente.models.list().data][:3]
+                return {"ok": True, "mensagem": f"{nome}: chave aceita ({len(modelos)} modelo(s) visíveis)."}
+            except Exception as erro:
+                nome_erro = type(erro).__name__
+                return {"ok": False, "mensagem": f"{nome}: a chave foi recusada ou a rede falhou ({nome_erro})."}
 
     # ---- memória (Fase 3)
     def fatos_listar(self, busca: str = "") -> dict:
@@ -811,16 +946,21 @@ class DesktopRuntime:
 
     def fatos_corrigir(self, id_, texto) -> dict:
         import memoria
-        memoria.corrigir_fato(id_, texto)
-        return self.fatos_listar()
+        with self._autorizar_operacao("memoria.fato.alterar", args_meta={"acao": "corrigir", "id": str(id_)}):
+            memoria.corrigir_fato(id_, texto)
+            return self.fatos_listar()
 
     def fatos_apagar(self, id_=None, trecho=None) -> dict:
         import memoria
-        if id_ is not None:
-            memoria.apagar_fato_por_id(id_)
-        elif trecho:
-            memoria.apagar_fato(trecho)
-        return self.fatos_listar()
+        with self._autorizar_operacao(
+            "memoria.fato.alterar",
+            args_meta={"acao": "apagar", "id": str(id_) if id_ is not None else ""},
+        ):
+            if id_ is not None:
+                memoria.apagar_fato_por_id(id_)
+            elif trecho:
+                memoria.apagar_fato(trecho)
+            return self.fatos_listar()
 
     def lembretes_listar(self) -> dict:
         import memoria
@@ -829,8 +969,9 @@ class DesktopRuntime:
 
     def lembrete_cancelar(self, numero=None, trecho=None) -> dict:
         import memoria
-        mensagem = memoria.cancelar_lembrete(numero=numero, trecho=trecho or "")
-        return {"mensagem": mensagem, **self.lembretes_listar()}
+        with self._autorizar_operacao("lembrete.cancelar", args_meta={"numero": numero}):
+            mensagem = memoria.cancelar_lembrete(numero=numero, trecho=trecho or "")
+            return {"mensagem": mensagem, **self.lembretes_listar()}
 
     def agenda_listar(self) -> dict:
         import memoria
@@ -838,17 +979,18 @@ class DesktopRuntime:
                 "aviso": "Eventos e fluxos agendados só disparam com o ULTRON aberto."}
 
     def agenda_criar(self, texto, quando, repetir="") -> dict:
-        import ferramentas
         import memoria
-        minutos = memoria.minutos_de_recorrencia(repetir)
-        due = ferramentas._quando_do_texto(quando)
-        memoria.add_evento(due, texto, minutos)
-        return {"mensagem": "Evento criado.", **self.agenda_listar()}
+        with self._autorizar_operacao("agenda.criar", args_meta={"repetir": str(repetir or "")}):
+            minutos = memoria.minutos_de_recorrencia(repetir)
+            due = memoria._quando_do_texto(quando)
+            memoria.add_evento(due, texto, minutos)
+            return {"mensagem": "Evento criado.", **self.agenda_listar()}
 
     def agenda_cancelar(self, numero=None, trecho=None) -> dict:
         import memoria
-        mensagem = memoria.cancelar_evento(numero=numero, trecho=trecho or "")
-        return {"mensagem": mensagem, **self.agenda_listar()}
+        with self._autorizar_operacao("agenda.cancelar", args_meta={"numero": numero}):
+            mensagem = memoria.cancelar_evento(numero=numero, trecho=trecho or "")
+            return {"mensagem": mensagem, **self.agenda_listar()}
 
     def fluxos_listar(self) -> dict:
         import fluxos
@@ -863,15 +1005,17 @@ class DesktopRuntime:
     def personalidade_salvar(self, valores: dict) -> dict:
         import personalidade
         import unlocks_state
-        dados = dict(valores or {})
-        if "perfil" in dados:
-            alvo = str(dados.get("perfil") or "ultron").strip().lower()
-            if not unlocks_state.perfil_desbloqueado(alvo):
-                dados["perfil"] = unlocks_state.carregar().get("activeProfile", "ultron")
-        salvo = personalidade.salvar(dados)
-        if "perfil" in dados:
-            unlocks_state.definir_perfil_ativo(salvo.get("perfil", "ultron"))
-        return salvo
+        campos = sorted(str(k) for k in (valores or {}))[:20] if isinstance(valores, dict) else []
+        with self._autorizar_operacao("personalidade.config", args_meta={"campos": campos}):
+            dados = dict(valores or {})
+            if "perfil" in dados:
+                alvo = str(dados.get("perfil") or "ultron").strip().lower()
+                if not unlocks_state.perfil_desbloqueado(alvo):
+                    dados["perfil"] = unlocks_state.carregar().get("activeProfile", "ultron")
+            salvo = personalidade.salvar(dados)
+            if "perfil" in dados:
+                unlocks_state.definir_perfil_ativo(salvo.get("perfil", "ultron"))
+            return salvo
 
     def synthesis_info(self) -> dict:
         import unlocks_state
@@ -879,55 +1023,59 @@ class DesktopRuntime:
 
     def synthesis_update(self, payload: dict) -> dict:
         import unlocks_state
-        dados = dict(payload or {})
-        if dados.get("reset_provoke") is True:
-            unlocks_state.resetar_provocacao()
+        campos = sorted(str(k) for k in (payload or {}))[:20] if isinstance(payload, dict) else []
+        with self._autorizar_operacao("synthesis.config", args_meta={"campos": campos}):
+            dados = dict(payload or {})
+            if dados.get("reset_provoke") is True:
+                unlocks_state.resetar_provocacao()
+                return unlocks_state.carregar()
+            if dados.get("konami_fusion") is True:
+                res = unlocks_state.processar_fusao_visao(emitir_evento=False)
+                self._emit_event({"type": "synthesis_event", **res})
+                if res.get("unlocked"):
+                    self._emit_event({
+                        "type": "synthesis_state",
+                        "state": res["state"],
+                        "newly_unlocked": res.get("newly_unlocked", []),
+                    })
+                return res
+            if isinstance(dados.get("sync"), dict):
+                res = unlocks_state.merge_unlocks_or(dados["sync"])
+                self._emit_event({"type": "synthesis_state", "state": res["state"], "newly_unlocked": res["newly_unlocked"]})
+                return res["state"]
+            unlock_target = dados.get("unlock")
+            if isinstance(unlock_target, str) and unlock_target.strip():
+                ativar = dados.get("activate", True) is not False
+                estado = unlocks_state.desbloquear(unlock_target, ativar=ativar)
+                self._emit_event({"type": "synthesis_state", "state": estado, "newly_unlocked": [unlock_target.strip().lower()]})
+                return estado
+            active = dados.get("activeProfile")
+            if isinstance(active, str) and active.strip():
+                estado = unlocks_state.definir_perfil_ativo(active)
+                try:
+                    import personalidade
+                    personalidade.salvar({"perfil": estado["activeProfile"]})
+                except Exception:
+                    pass
+                self._emit_event({"type": "synthesis_state", "state": estado})
+                return estado
             return unlocks_state.carregar()
-        if dados.get("konami_fusion") is True:
-            res = unlocks_state.processar_fusao_visao(emitir_evento=False)
-            self._emit_event({"type": "synthesis_event", **res})
-            if res.get("unlocked"):
-                self._emit_event({
-                    "type": "synthesis_state",
-                    "state": res["state"],
-                    "newly_unlocked": res.get("newly_unlocked", []),
-                })
-            return res
-        if isinstance(dados.get("sync"), dict):
-            res = unlocks_state.merge_unlocks_or(dados["sync"])
-            self._emit_event({"type": "synthesis_state", "state": res["state"], "newly_unlocked": res["newly_unlocked"]})
-            return res["state"]
-        unlock_target = dados.get("unlock")
-        if isinstance(unlock_target, str) and unlock_target.strip():
-            ativar = dados.get("activate", True) is not False
-            estado = unlocks_state.desbloquear(unlock_target, ativar=ativar)
-            self._emit_event({"type": "synthesis_state", "state": estado, "newly_unlocked": [unlock_target.strip().lower()]})
-            return estado
-        active = dados.get("activeProfile")
-        if isinstance(active, str) and active.strip():
-            estado = unlocks_state.definir_perfil_ativo(active)
-            try:
-                import personalidade
-                personalidade.salvar({"perfil": estado["activeProfile"]})
-            except Exception:
-                pass
-            self._emit_event({"type": "synthesis_state", "state": estado})
-            return estado
-        return unlocks_state.carregar()
 
     def synthesis_provoke(self, texto: str) -> dict:
         import unlocks_state
-        res = unlocks_state.processar_provocacao(texto, emitir_evento=False)
-        if res is None:
-            return {"handled": False, "state": unlocks_state.carregar()}
-        self._emit_event({"type": "synthesis_event", **res})
-        if res.get("stage") == 3:
-            self._emit_event({"type": "synthesis_state", "state": res["state"], "newly_unlocked": ["jarvis"]})
-        return res
+        with self._autorizar_operacao("synthesis.provoke", args_meta={"tamanho": len(str(texto or ""))}):
+            res = unlocks_state.processar_provocacao(texto, emitir_evento=False)
+            if res is None:
+                return {"handled": False, "state": unlocks_state.carregar()}
+            self._emit_event({"type": "synthesis_event", **res})
+            if res.get("stage") == 3:
+                self._emit_event({"type": "synthesis_state", "state": res["state"], "newly_unlocked": ["jarvis"]})
+            return res
 
     def personalidade_restaurar(self) -> dict:
         import personalidade
-        return personalidade.restaurar_padrao()
+        with self._autorizar_operacao("personalidade.restaurar"):
+            return personalidade.restaurar_padrao()
 
     def personalidade_previa(self) -> dict:
         """Mostra a instrução que a IA recebe com o perfil atual (sem chamar provedor)."""
@@ -950,12 +1098,14 @@ class DesktopRuntime:
 
     def skills_aprovar(self, nome: str) -> dict:
         import skills
-        return {"ok": True, "slug": skills.aprovar(nome)}
+        with self._autorizar_operacao("skill.aprovar", args_meta={"nome": str(nome)}):
+            return {"ok": True, "slug": skills.aprovar(nome)}
 
     def skills_descartar(self, nome: str) -> dict:
         import skills
-        skills.descartar(nome)
-        return {"ok": True}
+        with self._autorizar_operacao("skill.descartar", args_meta={"nome": str(nome)}):
+            skills.descartar(nome)
+            return {"ok": True}
 
     def _confirmar_interpretacao(self, fala: str, incerteza: dict, timeout: float = 20.0) -> bool:
         """Pede confirmação ao painel quando o reconhecimento ficou ambíguo.
@@ -1012,37 +1162,38 @@ class DesktopRuntime:
         return self._updater.check()
 
     def apply_update(self, restart_after: bool = False) -> dict:
+        _ = restart_after
         if self._updater is None:
             return {"status": "indisponivel", "message": "Módulo de atualização não carregado."}
-        return self._updater.apply(restart_after=restart_after)
+        with self._autorizar_operacao("sistema.update.preparar", args_meta={"acao": "preparar"}):
+            return self._updater.apply(restart_after=False)
 
     def update_and_restart(self) -> dict:
-        """Passo 2 do botão: aplica o que já foi verificado e, se necessário, reinicia.
-
-        Fluxo: se ainda não há pacote em staging, baixa e verifica; aplica o que dá
-        na hora; se sobrar arquivo em uso, dispara o script de troca e encerra o app.
-        """
+        """Prepara e verifica a atualização em staging sem executar nem reiniciar."""
         if self._updater is None:
             return {"status": "indisponivel", "message": "Módulo de atualização não carregado."}
-        job = self._updater._job or {}
-        if job.get("status") not in {"pronto"}:
-            job = self._updater.apply(restart_after=True)
+        with self._autorizar_operacao("sistema.update.preparar", args_meta={"acao": "preparar"}):
+            job = self._updater._job or {}
+            if job.get("status") == "pronto":
+                return {
+                    "status": "pronto",
+                    "needs_restart": True,
+                    "message": "Atualização preparada em staging. Execute via lançamento com PIN para aplicar e reiniciar.",
+                    "job": job,
+                }
+            job = self._updater.apply(restart_after=False)
             return {"status": "baixando", "job": job}
-        if job.get("needs_restart"):
-            disparado = self._updater.launch_apply()
-            if disparado:
-                self.request_shutdown()
-            return {"status": "reiniciando" if disparado else "erro",
-                    "message": "Aplicando e reiniciando…" if disparado else "Não consegui iniciar a troca de arquivos.",
-                    "job": job}
-        return {"status": "aplicado", "message": job.get("message") or "Atualização aplicada.",
-                "job": job}
 
     def launch_update(self) -> bool:
-        return bool(self._updater and self._updater.launch_apply())
+        with self._autorizar_operacao("sistema.update.executar", args_meta={"acao": "launch_update"}):
+            disparado = bool(self._updater and self._updater.launch_apply())
+            if disparado:
+                self.request_shutdown()
+            return disparado
 
     def rollback_update(self) -> bool:
-        return bool(self._updater and self._updater.rollback())
+        with self._autorizar_operacao("sistema.update.rollback", args_meta={"acao": "rollback_update"}):
+            return bool(self._updater and self._updater.rollback())
 
     def conversation_turns(self) -> list[dict]:
         with self._turns_lock:
@@ -1050,10 +1201,11 @@ class DesktopRuntime:
 
     def limpar_conversa(self) -> int:
         """Esvazia o bate-papo da sessão. Devolve quantas mensagens saíram."""
-        with self._turns_lock:
-            removidas = len(self._turns)
-            self._turns.clear()
-        return removidas
+        with self._autorizar_operacao("conversa.limpar"):
+            with self._turns_lock:
+                removidas = len(self._turns)
+                self._turns.clear()
+            return removidas
 
     def _set_voice_state(self, state: str, error: str | None = None) -> None:
         self._voice_state = str(state)[:40]
@@ -1080,11 +1232,7 @@ class DesktopRuntime:
                 return
             self._main.pausado.set()
             self._stop.set()
-            with self._pending_lock:
-                for pending in self._pending.values():
-                    pending["approved"] = False
-                    pending["pin"] = None
-                    pending["event"].set()
+            self._cancelar_confirmacoes_pendentes()
             self._commands.put(None)
             self._cancelar_falas(parar_voz=True)
             with self._speech_lock:
@@ -1116,12 +1264,23 @@ class DesktopRuntime:
                 except Exception:
                     pass
                 self._vigilancia_processos = None
-            self.stop_mobile_server()
-            try:
-                import midia_windows
-                midia_windows.parar_monitor()
-            except Exception:
-                pass
+            with self._obter_seguranca().escopo_sistema("graceful_shutdown"):
+                self.stop_mobile_server()
+                try:
+                    import midia_windows
+                    if self._media_listener is not None and hasattr(midia_windows, "remover_ouvinte"):
+                        midia_windows.remover_ouvinte(self._media_listener)
+                    self._media_listener = None
+                    midia_windows.parar_monitor()
+                except Exception:
+                    pass
+                ka = getattr(self, "_keep_awake", None)
+                if ka is not None:
+                    try:
+                        with self._autorizar_operacao("sistema.keep_awake.liberar"):
+                            ka.shutdown()
+                    except Exception:
+                        pass
             self._api_running = False
             self._started = False
             notifiers = getattr(self._cerebro, "NOTIFICADORES", None)
@@ -1171,24 +1330,21 @@ class DesktopRuntime:
         """Inicia o servidor LAN Mobile sob demanda quando houver pareamento ativo."""
         if not getattr(config, "MOBILE_ENABLED", True):
             return False
-        with self._mobile_lock:
-            if self._mobile_server is not None and self._mobile_api_running:
+        with self._autorizar_operacao("sistema.lifecycle.iniciar"):
+            with self._mobile_lock:
+                if self._mobile_server is not None and self._mobile_api_running:
+                    return True
+                import mobile_api
+                import mobile_pairing
+                if not mobile_pairing.tem_pareamento_ativo():
+                    return False
+                srv, mobile_url = mobile_api.create_mobile_server(self)
+                t = threading.Thread(target=srv.serve_forever, name="ultron-mobile-api", daemon=True)
+                t.start()
+                self._mobile_server = srv
+                self._mobile_thread = t
+                self.set_mobile_api_state(True, mobile_url)
                 return True
-            import mobile_api
-            import mobile_pairing
-            if not mobile_pairing.tem_pareamento_ativo():
-                return False
-            srv, mobile_url = mobile_api.create_mobile_server(self)
-            t = threading.Thread(target=srv.serve_forever, name="ultron-mobile-api", daemon=True)
-            t.start()
-            self._mobile_server = srv
-            self._mobile_thread = t
-            self.set_mobile_api_state(True, mobile_url)
-            try:
-                mobile_pairing.garantir_firewall_windows()
-            except Exception:
-                pass
-            return True
 
     def stop_mobile_server(self) -> None:
         with self._mobile_lock:
@@ -1198,14 +1354,15 @@ class DesktopRuntime:
             self._mobile_thread = None
             self.set_mobile_api_state(False, None)
         if srv is not None:
-            try:
-                srv.shutdown()
-            except Exception:
-                pass
-            try:
-                srv.server_close()
-            except Exception:
-                pass
+            with self._autorizar_operacao("sistema.lifecycle.encerrar"):
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
         if t is not None and t is not threading.current_thread():
             t.join(timeout=3)
 
@@ -1220,25 +1377,20 @@ class DesktopRuntime:
         return dados
 
     def mobile_pairing_qr(self, device_id: str | None = None) -> dict:
-        """Obtém o QR Code persistido (sem rotacionar o segredo), criando só no 1º pareamento."""
+        """Obtém o QR Code persistido em modo estritamente somente-leitura (sem criar segredo nem chamar netsh)."""
         import mobile_bridge
         import mobile_pairing
         resultado = mobile_pairing.obter_pareamento_ativo_com_qr(device_id=device_id)
+        comum = {
+            "mobile_server_running": bool(self._mobile_api_running),
+            "mobile_server_url": self._mobile_api_url,
+            "connection": mobile_bridge.get_bridge().connection_snapshot(),
+            "port_conflict": getattr(self._mobile_server, "port_conflict", None),
+            "firewall": mobile_pairing.status_firewall_windows(),
+        }
         if resultado is None:
-            resultado = mobile_pairing.criar_ou_rotacionar(
-                device_id=device_id,
-                killswitch_separado=False,
-            )
-        try:
-            self.ensure_mobile_server_running()
-        except Exception as erro:
-            self._registrar_falha("mobile_api.start", erro)
-        resultado["mobile_server_running"] = bool(self._mobile_api_running)
-        resultado["mobile_server_url"] = self._mobile_api_url
-        resultado["connection"] = mobile_bridge.get_bridge().connection_snapshot()
-        resultado["port_conflict"] = getattr(self._mobile_server, "port_conflict", None)
-        resultado["firewall"] = mobile_pairing.status_firewall_windows()
-        return resultado
+            return {"configured": False, "paired": False, **comum}
+        return {"configured": True, "paired": True, **resultado, **comum}
 
     def mobile_pairing_rotate(
         self,
@@ -1247,35 +1399,53 @@ class DesktopRuntime:
     ) -> dict:
         import mobile_bridge
         import mobile_pairing
-        resultado = mobile_pairing.criar_ou_rotacionar(
-            device_id=device_id,
-            killswitch_separado=bool(killswitch_separado),
-        )
-        try:
-            self.ensure_mobile_server_running()
-        except Exception as erro:
-            self._registrar_falha("mobile_api.start", erro)
-        resultado["mobile_server_running"] = bool(self._mobile_api_running)
-        resultado["mobile_server_url"] = self._mobile_api_url
-        resultado["connection"] = mobile_bridge.get_bridge().connection_snapshot()
-        resultado["port_conflict"] = getattr(self._mobile_server, "port_conflict", None)
-        resultado["firewall"] = mobile_pairing.status_firewall_windows()
-        self._log_seg("mobile_pairing_rotate", "ALLOW", "user_requested")
-        return resultado
+        with self._autorizar_operacao(
+            "mobile.pairing.rotacionar",
+            args_meta={"device_id": device_id or "auto", "killswitch_separado": bool(killswitch_separado)},
+            derivar=frozenset({"sistema.lifecycle.iniciar"}),
+        ):
+            resultado = mobile_pairing.criar_ou_rotacionar(
+                device_id=device_id,
+                killswitch_separado=bool(killswitch_separado),
+            )
+            try:
+                self.ensure_mobile_server_running()
+            except Exception as erro:
+                self._registrar_falha("mobile_api.start", erro)
+            resultado["mobile_server_running"] = bool(self._mobile_api_running)
+            resultado["mobile_server_url"] = self._mobile_api_url
+            resultado["connection"] = mobile_bridge.get_bridge().connection_snapshot()
+            resultado["port_conflict"] = getattr(self._mobile_server, "port_conflict", None)
+            resultado["firewall"] = mobile_pairing.status_firewall_windows()
+            self._log_seg("mobile_pairing_rotate", "ALLOW", "user_requested")
+            return resultado
 
     def mobile_pairing_revoke(self, device_id: str | None = None) -> dict:
         import mobile_pairing
-        resultado = mobile_pairing.revogar(device_id)
-        if not resultado.get("configured"):
-            self.stop_mobile_server()
-            try:
-                import midia_windows
-                midia_windows.parar_monitor()
-            except Exception:
-                pass
-        resultado["mobile_server_running"] = bool(self._mobile_api_running)
-        self._log_seg("mobile_pairing_revoke", "ALLOW", "user_requested")
-        return resultado
+        with self._autorizar_operacao(
+            "mobile.pairing.revogar",
+            args_meta={"device_id": device_id or "all"},
+            derivar=frozenset({"sistema.lifecycle.encerrar"}),
+        ):
+            resultado = mobile_pairing.revogar(device_id)
+            if not resultado.get("configured"):
+                self.stop_mobile_server()
+                try:
+                    import midia_windows
+                    if self._media_listener is not None and hasattr(midia_windows, "remover_ouvinte"):
+                        midia_windows.remover_ouvinte(self._media_listener)
+                    self._media_listener = None
+                except Exception:
+                    pass
+            resultado["mobile_server_running"] = bool(self._mobile_api_running)
+            self._log_seg("mobile_pairing_revoke", "ALLOW", "user_requested")
+            return resultado
+
+    def mobile_firewall_configurar(self) -> dict:
+        import mobile_pairing
+        with self._autorizar_operacao("mobile.firewall", args_meta={"acao": "garantir_firewall_windows"}):
+            fw = mobile_pairing.garantir_firewall_windows()
+            return {"ok": bool(fw.get("configured")), "firewall": fw}
 
     def mobile_telemetry_info(self) -> dict:
         import mobile_bridge
@@ -1294,39 +1464,54 @@ class DesktopRuntime:
         reason: str = "tab_open",
     ) -> dict:
         import mobile_bridge
-        bridge = mobile_bridge.get_bridge()
-        if str(action or "").strip().lower() == "subscribe":
-            return bridge.subscribe_telemetry(device_id=device_id, interval_ms=interval_ms, reason=reason)
-        return bridge.unsubscribe_telemetry(device_id=device_id, reason=reason)
+        with self._autorizar_operacao("mobile.telemetry", args_meta={"action": str(action or "")}):
+            bridge = mobile_bridge.get_bridge()
+            if str(action or "").strip().lower() == "subscribe":
+                return bridge.subscribe_telemetry(device_id=device_id, interval_ms=interval_ms, reason=reason)
+            return bridge.unsubscribe_telemetry(device_id=device_id, reason=reason)
 
     def mobile_island_push(self, payload: dict) -> dict:
         import mobile_bridge
-        return mobile_bridge.get_bridge().push_mobile_island(payload)
+        with self._autorizar_operacao(
+            "mobile.island.push",
+            args_meta={"mode": str((payload or {}).get("mode") or "") if isinstance(payload, dict) else ""},
+        ):
+            return mobile_bridge.get_bridge().push_mobile_island(payload)
 
     def mobile_md_sync(self, payload: dict) -> dict:
         import obsidian
-        return obsidian.md_delta_sync(payload)
+        op = ""
+        if isinstance(payload, dict):
+            op = str(payload.get("phase") or payload.get("op") or "").strip().lower()
+        with self._autorizar_operacao("mobile.md_sync", args_meta={"op": op}, contexto={"op": op}):
+            return obsidian.md_delta_sync(payload)
 
     def set_microphone_paused(self, paused: bool) -> bool:
-        with self._microphone_lock:
-            if not self._started:
-                return False
-            if paused:
-                self._main.pausado.set()
-                ouvido = self._ouvido
-                deadline = time.monotonic() + 4.0
-                while ouvido is not None and ouvido.capturando.is_set() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                return ouvido is None or not ouvido.capturando.is_set()
-            if self._stop.is_set():
-                return False
-            self._main.pausado.clear()
-            return True
+        with self._autorizar_operacao("microphone.pause", args_meta={"paused": bool(paused)}):
+            with self._microphone_lock:
+                if not self._started:
+                    return False
+                if paused:
+                    self._main.pausado.set()
+                    ouvido = self._ouvido
+                    deadline = time.monotonic() + 4.0
+                    while ouvido is not None and ouvido.capturando.is_set() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    return ouvido is None or not ouvido.capturando.is_set()
+                if self._stop.is_set():
+                    return False
+                self._main.pausado.clear()
+                return True
 
     @staticmethod
     def _microphone_settings_path() -> Path:
-        root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(root) / "ULTRON" / "microphone.json"
+        eh_portatil = os.environ.get("ULTRON_PORTABLE") == "1" or (config.BASE / ".portable").exists()
+        if eh_portatil or os.environ.get("ULTRON_DATA_DIR"):
+            return getattr(config, "ARQUIVO_PREFS_MIC", getattr(config, "DIR_DADOS", config.BASE / "dados") / "microphone.json")
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "ULTRON" / "microphone.json"
+        return getattr(config, "ARQUIVO_PREFS_MIC", getattr(config, "DIR_DADOS", config.BASE / "dados") / "microphone.json")
 
     @classmethod
     def _load_microphone_preference(cls):
@@ -1376,7 +1561,15 @@ class DesktopRuntime:
             selected_available = default is not None
             selected_name = default["name"] if default else "Padrão do sistema"
             target_index = default["index"] if default else -1
-        self._apply_microphone_device(target_index, self._microphone_preference["id"] if self._microphone_preference else None)
+        if not selected_available:
+            self._microphone_device_index = -1
+            self._microphone_error = (
+                f"O microfone selecionado não está disponível: {selected_name}. Escolha outra entrada antes de retomar a escuta."
+                if self._microphone_preference
+                else "Nenhuma entrada padrão de microfone está disponível. Conecte ou selecione um dispositivo de entrada."
+            )
+            if not getattr(self, "_started", False):
+                self._voice_state = "erro"
         devices = [{"id": None, "name": "Padrão do sistema"}]
         devices.extend({"id": device["id"], "name": device["name"]} for device in inputs)
         return {"devices": devices, "selected_id": self._microphone_preference["id"] if self._microphone_preference else None,
@@ -1386,44 +1579,49 @@ class DesktopRuntime:
     def select_microphone(self, device_id):
         if device_id is not None and (not isinstance(device_id, str) or len(device_id) > 512):
             raise ValueError("Identificador de microfone inválido.")
-        audio, inputs = self._audio_inputs()
-        selected = next((device for device in inputs if device["id"] == device_id), None) if device_id else None
-        if device_id is not None and selected is None:
-            raise LookupError("O microfone escolhido não está disponível. Atualize a lista e selecione uma entrada conectada.")
-        target_index = selected["index"] if selected else next(
-            (item["index"] for item in inputs if item["index"] == audio.default.device[0]), -1)
-        if target_index == -1:
-            raise LookupError("Não há entrada padrão de áudio disponível. Conecte um microfone ou escolha outra entrada.")
-        preference = {"id": selected["id"], "name": selected["name"]} if selected else None
-        with self._microphone_lock:
-            was_paused = bool(self._started and self._main.pausado.is_set())
-            if self._started:
-                self._main.pausado.set()
-                ouvido = self._ouvido
-                deadline = time.monotonic() + 4.0
-                while ouvido is not None and ouvido.capturando.is_set() and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                if ouvido is not None and ouvido.capturando.is_set():
-                    raise RuntimeError("A captura atual não foi liberada; tente novamente.")
-            settings = self._microphone_settings_path()
-            try:
-                settings.parent.mkdir(parents=True, exist_ok=True)
-                temporary = settings.with_suffix(".tmp")
-                temporary.write_text(json.dumps(preference or {"id": None, "name": "Padrão do sistema"}, ensure_ascii=False), encoding="utf-8")
-                temporary.replace(settings)
-            except OSError as exc:
+        with self._autorizar_operacao(
+            "microphone.select",
+            args_meta={"has_device": device_id is not None},
+            permitir_setup=True,
+        ):
+            audio, inputs = self._audio_inputs()
+            selected = next((device for device in inputs if device["id"] == device_id), None) if device_id else None
+            if device_id is not None and selected is None:
+                raise LookupError("O microfone escolhido não está disponível. Atualize a lista e selecione uma entrada conectada.")
+            target_index = selected["index"] if selected else next(
+                (item["index"] for item in inputs if item["index"] == audio.default.device[0]), -1)
+            if target_index == -1:
+                raise LookupError("Não há entrada padrão de áudio disponível. Conecte um microfone ou escolha outra entrada.")
+            preference = {"id": selected["id"], "name": selected["name"]} if selected else None
+            with self._microphone_lock:
+                was_paused = bool(self._started and self._main.pausado.is_set())
+                if self._started:
+                    self._main.pausado.set()
+                    ouvido = self._ouvido
+                    deadline = time.monotonic() + 4.0
+                    while ouvido is not None and ouvido.capturando.is_set() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if ouvido is not None and ouvido.capturando.is_set():
+                        raise RuntimeError("A captura atual não foi liberada; tente novamente.")
+                settings = self._microphone_settings_path()
+                try:
+                    settings.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = settings.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(preference or {"id": None, "name": "Padrão do sistema"}, ensure_ascii=False), encoding="utf-8")
+                    temporary.replace(settings)
+                except OSError as exc:
+                    if self._started and not was_paused and not self._stop.is_set():
+                        self._main.pausado.clear()
+                    raise RuntimeError("Não foi possível salvar a preferência do microfone no perfil local do Windows.") from exc
+                self._microphone_preference = preference
+                self._apply_microphone_device(target_index, device_id)
+                self._microphone_error = None
+                self._voice_state = "iniciando"
                 if self._started and not was_paused and not self._stop.is_set():
                     self._main.pausado.clear()
-                raise RuntimeError("Não foi possível salvar a preferência do microfone no perfil local do Windows.") from exc
-            self._microphone_preference = preference
-            self._apply_microphone_device(target_index, device_id)
-            self._microphone_error = None
-            self._voice_state = "iniciando"
-            if self._started and not was_paused and not self._stop.is_set():
-                self._main.pausado.clear()
-        return {"selected_id": device_id, "selected_name": selected["name"] if selected else "Padrão do sistema",
-                "selected_available": True, "active_name": selected["name"] if selected else
-                next(item["name"] for item in inputs if item["index"] == target_index)}
+            return {"selected_id": device_id, "selected_name": selected["name"] if selected else "Padrão do sistema",
+                    "selected_available": True, "active_name": selected["name"] if selected else
+                    next(item["name"] for item in inputs if item["index"] == target_index)}
 
     def _apply_microphone_device(self, device_index, device_id=None):
         with self._microphone_lock:
@@ -1572,83 +1770,135 @@ class DesktopRuntime:
         self._log_seg("unlock", "ALLOW", "hello_verified")
         return {"unlocked": True, "method": "hello", "session": estado}
 
-    # ---- tentativas de PIN persistidas entre reinícios (dados/sessao.json)
+    # ---- tentativas de PIN persistidas com selo HMAC (seguranca.py)
     @staticmethod
     def _ler_estado_unlock() -> tuple[int, float]:
+        import seguranca
         try:
-            value = json.loads(ARQUIVO_SESSAO.read_text(encoding="utf-8"))
-            falhas = int(value.get("unlock_falhas", 0))
-            espera = float(value.get("unlock_espera_ate", 0.0))
-            return max(0, falhas), max(0.0, espera)
-        except (OSError, ValueError, TypeError, AttributeError):
+            bloqueado, espera = seguranca.pin_lockout_ativo(ARQUIVO_SESSAO)
+            falhas, espera_lida, _ = seguranca._ler_estado_pin_unlocked(ARQUIVO_SESSAO)
+            return (0 if bloqueado else falhas), float(espera if bloqueado else espera_lida)
+        except Exception:
             return 0, 0.0
 
     @staticmethod
     def _gravar_estado_unlock(falhas: int, espera_ate: float) -> None:
+        import seguranca
         try:
-            ARQUIVO_SESSAO.parent.mkdir(parents=True, exist_ok=True)
-            temporary = ARQUIVO_SESSAO.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"unlock_falhas": int(falhas),
-                                             "unlock_espera_ate": float(espera_ate)}),
-                                 encoding="utf-8")
-            temporary.replace(ARQUIVO_SESSAO)
-        except OSError:
-            pass          # sem arquivo o bloqueio continua valendo nesta execução
+            with seguranca._PIN_LOCK:
+                seguranca._gravar_estado_pin_unlocked(int(falhas), float(espera_ate), ARQUIVO_SESSAO)
+        except Exception:
+            pass
 
     def unlock_pin(self, pin: str) -> dict:
-        if time.time() < self._unlock_espera_ate:
-            self._log_seg("unlock", "DENY", "pin_locked_out")
-            return {"unlocked": False, "error": "too_many_attempts"}
+        seg_mod = importlib.import_module("seguranca")
         try:
-            security = self._security or importlib.import_module("seguranca")
-            tem_pin = bool(security.pin_configurado())
-        except Exception:
-            security = None
-            tem_pin = False
-        if not tem_pin:
-            self._log_seg("unlock", "DENY", "no_method_configured")
-            return {"unlocked": False, "error": "no_method_configured"}
-        try:
-            valido = bool(security.pin_valido(pin))
-        except Exception:
-            valido = False
-        if not valido:
-            with self._unlock_lock:
-                self._unlock_falhas += 1
-                bloqueado = self._unlock_falhas >= UNLOCK_FALHAS_MAX
-                if bloqueado:
+            use_unified = bool(
+                (self._security is None and hasattr(seg_mod, "verificar_pin_com_lockout"))
+                or (self._security is not None and hasattr(self._security, "verificar_pin_com_lockout"))
+            )
+            if use_unified:
+                lock_sec = self._security if self._security is not None else seg_mod
+                valido, motivo = lock_sec.verificar_pin_com_lockout(pin, ARQUIVO_SESSAO)
+                falhas_atual, espera_atual = self._ler_estado_unlock()
+                with self._unlock_lock:
+                    self._unlock_falhas = int(falhas_atual)
+                    self._unlock_espera_ate = float(espera_atual)
+                if not valido:
+                    if motivo == "pin_locked_out":
+                        self._log_seg("unlock", "DENY", "pin_locked_out")
+                        return {"unlocked": False, "error": "too_many_attempts"}
+                    if motivo == "no_method_configured":
+                        self._log_seg("unlock", "DENY", "no_method_configured")
+                        return {"unlocked": False, "error": "no_method_configured"}
+                    self._log_seg("unlock", "DENY", "pin_invalid_or_missing")
+                    return {"unlocked": False, "error": "pin_invalid"}
+                with self._unlock_lock:
                     self._unlock_falhas = 0
-                    self._unlock_espera_ate = time.time() + UNLOCK_ESPERA_S
-                self._gravar_estado_unlock(self._unlock_falhas, self._unlock_espera_ate)
-            self._log_seg("unlock", "DENY", "pin_locked_out" if bloqueado else "pin_invalid_or_missing")
-            return {"unlocked": False, "error": "too_many_attempts" if bloqueado else "pin_invalid"}
-        with self._unlock_lock:
-            self._unlock_falhas = 0
-            self._unlock_espera_ate = 0.0
-            self._gravar_estado_unlock(0, 0.0)
-        estado = sessao.desbloquear("pin")
-        self._log_seg("unlock", "ALLOW", "pin_verified")
-        return {"unlocked": True, "method": "pin", "session": estado}
+                    self._unlock_espera_ate = 0.0
+                estado = sessao.desbloquear("pin")
+                self._log_seg("unlock", "ALLOW", "pin_verified")
+                return {"unlocked": True, "method": "pin", "session": estado}
+
+            tem_lock_sec = bool(
+                self._security is not None
+                and hasattr(self._security, "pin_lockout_ativo")
+                and hasattr(self._security, "registrar_falha_pin")
+                and hasattr(self._security, "limpar_falhas_pin")
+            )
+            lock_sec = self._security if tem_lock_sec else (seg_mod if hasattr(seg_mod, "pin_lockout_ativo") else None)
+            if lock_sec is not None:
+                bloqueado_pre, espera_pre = lock_sec.pin_lockout_ativo(ARQUIVO_SESSAO)
+                self._unlock_espera_ate = float(espera_pre)
+                if bloqueado_pre:
+                    self._log_seg("unlock", "DENY", "pin_locked_out")
+                    return {"unlocked": False, "error": "too_many_attempts"}
+            elif time.time() < self._unlock_espera_ate:
+                self._log_seg("unlock", "DENY", "pin_locked_out")
+                return {"unlocked": False, "error": "too_many_attempts"}
+            try:
+                security = self._security or seg_mod
+                tem_pin = bool(security.pin_configurado())
+            except Exception:
+                security = None
+                tem_pin = False
+            if not tem_pin:
+                self._log_seg("unlock", "DENY", "no_method_configured")
+                return {"unlocked": False, "error": "no_method_configured"}
+            try:
+                valido = bool(security.pin_valido(pin))
+            except Exception:
+                valido = False
+            if not valido:
+                if lock_sec is not None:
+                    bloqueado, falhas, espera_ate = lock_sec.registrar_falha_pin(ARQUIVO_SESSAO)
+                    with self._unlock_lock:
+                        self._unlock_falhas = int(falhas)
+                        self._unlock_espera_ate = float(espera_ate)
+                else:
+                    with self._unlock_lock:
+                        self._unlock_falhas += 1
+                        bloqueado = self._unlock_falhas >= UNLOCK_FALHAS_MAX
+                        if bloqueado:
+                            self._unlock_falhas = 0
+                            self._unlock_espera_ate = time.time() + UNLOCK_ESPERA_S
+                        self._gravar_estado_unlock(self._unlock_falhas, self._unlock_espera_ate)
+                self._log_seg("unlock", "DENY", "pin_locked_out" if bloqueado else "pin_invalid_or_missing")
+                return {"unlocked": False, "error": "too_many_attempts" if bloqueado else "pin_invalid"}
+            if lock_sec is not None:
+                lock_sec.limpar_falhas_pin(ARQUIVO_SESSAO)
+            else:
+                self._gravar_estado_unlock(0, 0.0)
+            with self._unlock_lock:
+                self._unlock_falhas = 0
+                self._unlock_espera_ate = 0.0
+            estado = sessao.desbloquear("pin")
+            self._log_seg("unlock", "ALLOW", "pin_verified")
+            return {"unlocked": True, "method": "pin", "session": estado}
+        finally:
+            pin = None
 
     def lock(self) -> dict:
         sessao.bloquear()
+        self._cancelar_confirmacoes_pendentes()
         self._log_seg("lock", "ALLOW", "session_locked")
         return {"locked": True}
 
     def set_autostart(self, enabled: bool) -> dict:
         """Ativa ou desativa a inicialização automática do ULTRON com o Windows."""
-        autostart_mod = importlib.import_module("desktop_autostart")
-        if enabled:
-            exe_atual = Path(sys.executable)
-            pythonw = exe_atual.with_name("pythonw.exe")
-            python_exe = pythonw if pythonw.is_file() else exe_atual
-            script_path = Path(__file__).resolve().with_name("desktop.py")
-            autostart_mod.install(None, python_exe, script_path)
-            self._log_seg("autostart", "ALLOW", "enabled")
-        else:
-            autostart_mod.remove(None)
-            self._log_seg("autostart", "ALLOW", "disabled")
-        return {"autostart_installed": bool(autostart_mod.is_installed())}
+        with self._autorizar_operacao("sistema.autostart", args_meta={"enabled": bool(enabled)}):
+            autostart_mod = importlib.import_module("desktop_autostart")
+            if enabled:
+                exe_atual = Path(sys.executable)
+                pythonw = exe_atual.with_name("pythonw.exe")
+                python_exe = pythonw if pythonw.is_file() else exe_atual
+                script_path = Path(__file__).resolve().with_name("desktop.py")
+                autostart_mod.install(None, python_exe, script_path)
+                self._log_seg("autostart", "ALLOW", "enabled")
+            else:
+                autostart_mod.remove(None)
+                self._log_seg("autostart", "ALLOW", "disabled")
+            return {"autostart_installed": bool(autostart_mod.is_installed())}
 
     def get_snapshot(self, *, include_telemetry: bool = True) -> dict:
         autostart = False
@@ -1774,7 +2024,8 @@ class DesktopRuntime:
     def fechar_palco(self) -> dict:
         """Fecha o palco da interface e limpa o estado compartilhado."""
         import palco
-        return palco.fechar()
+        with self._autorizar_operacao("palco.fechar"):
+            return palco.fechar()
 
     def _notify(self, text: str) -> None:
         try:
@@ -1787,7 +2038,406 @@ class DesktopRuntime:
                 rotulo = "Assistente"
             full_text = f"Notificação de {rotulo}."
         self._emit_event({"type": "notification", "message": full_text[:1000]})
+        try:
+            import personalidade
+            rotulo = personalidade.nome_exibicao_ativo()
+        except Exception:
+            rotulo = "Assistente"
+        self.publish_notice(
+            source="pc",
+            title=rotulo,
+            message=full_text[:320],
+            severity="info",
+            ttl_ms=7000,
+        )
         self._agendar_fala(full_text[:4000], notificacao=True)
+
+    def _safe_redact(self, text: str) -> str:
+        sec = getattr(self, "_security", None)
+        if sec is not None and callable(getattr(sec, "redigir", None)):
+            try:
+                return str(sec.redigir(str(text)))
+            except Exception:
+                pass
+        return str(text)
+
+    def publish_notice(
+        self,
+        *,
+        source: str,
+        title: str,
+        message: str = "",
+        severity: str = "info",
+        clear_key: str | None = None,
+        clear: bool = False,
+        action: dict | None = None,
+        ttl_ms: int | None = 7000,
+        deduplicate: bool = False,
+    ) -> dict | None:
+        bus = getattr(self, "_event_bus", None)
+        if bus is None:
+            return None
+        lock = getattr(self, "_notices_lock", None)
+        keys = getattr(self, "_active_notice_keys", None)
+        key_str = str(clear_key or "").strip()[:80]
+        if clear:
+            if not key_str:
+                return None
+            if keys is not None and lock is not None:
+                with lock:
+                    if key_str not in keys:
+                        return None
+                    keys.discard(key_str)
+            payload = {"clear": True, "clear_key": key_str, "ts": time.time()}
+            bus.publish("island:notices", payload)
+            return payload
+
+        if key_str and keys is not None and lock is not None:
+            with lock:
+                if deduplicate and key_str in keys:
+                    return None
+                keys.add(key_str)
+
+        sev = str(severity or "info").strip().lower()
+        if sev not in {"info", "warn", "error", "success"}:
+            sev = "info"
+        payload: dict = {
+            "id": f"notice_{uuid.uuid4().hex[:10]}",
+            "source": str(source or "pc").strip()[:24],
+            "title": self._safe_redact(str(title or "Aviso")).strip()[:80],
+            "message": self._safe_redact(str(message or "")).strip()[:320],
+            "severity": sev,
+            "ttl_ms": None if ttl_ms is None else max(1500, min(30000, int(ttl_ms))),
+            "ts": time.time(),
+            "clear": False,
+        }
+        if key_str:
+            payload["clear_key"] = key_str
+        if isinstance(action, dict) and action.get("label") and action.get("kind"):
+            payload["action"] = {
+                "label": str(action["label"]).strip()[:32],
+                "kind": str(action["kind"]).strip()[:32],
+                "command": str(action.get("command") or "").strip()[:200],
+            }
+        bus.publish("island:notices", payload)
+        return payload
+
+    def publish_mobile_notice(self, device_id: str | None, payload: dict) -> dict | None:
+        if not isinstance(payload, dict):
+            return None
+        priority = str(payload.get("priority") or "normal").strip().lower()
+        sev = "warn" if priority == "high" else "info"
+        ttl_ms = int(payload.get("ttlMs") or 5500)
+        rotulo_device = str(payload.get("title") or device_id or "Celular").strip()[:80]
+        return self.publish_notice(
+            source="mobile",
+            title=rotulo_device,
+            message=str(payload.get("subtitle") or payload.get("mode") or "Notificação mobile"),
+            severity=sev,
+            ttl_ms=ttl_ms,
+        )
+
+    def _coletar_live_activity(self, agora_wall: float | None = None) -> dict:
+        ka = getattr(self, "_keep_awake", None)
+        keep_awake = bool(ka.active) if ka is not None else False
+        now_wall = time.time() if agora_wall is None else float(agora_wall)
+        timers: list[dict] = []
+        try:
+            import memoria
+            pendentes = memoria.lembretes_pendentes()
+            for idx, item in enumerate(pendentes or []):
+                if not isinstance(item, (tuple, list)) or len(item) < 2:
+                    continue
+                due_ts = float(item[0])
+                label = str(item[1] or "").strip()
+                if due_ts < (now_wall - 60.0) or due_ts > (now_wall + 86400.0):
+                    continue
+                rem = max(0, int(round(due_ts - now_wall)))
+                timers.append({
+                    "id": f"rem_{int(due_ts)}_{idx}",
+                    "label": self._safe_redact(label)[:80] or "Lembrete",
+                    "due_ts": due_ts,
+                    "remaining_s": rem,
+                })
+                if len(timers) >= 5:
+                    break
+        except Exception:
+            timers = []
+        return {"keep_awake": keep_awake, "timers": timers}
+
+    def _publish_live_activity(self, *, force: bool = False, agora_wall: float | None = None) -> dict:
+        data = self._coletar_live_activity(agora_wall=agora_wall)
+        sig = (
+            bool(data["keep_awake"]),
+            tuple((round(t["due_ts"], 2), t["label"]) for t in data["timers"]),
+        )
+        bus = getattr(self, "_event_bus", None)
+        if bus is not None and (force or sig != getattr(self, "_last_live_activity_sig", None)):
+            self._last_live_activity_sig = sig
+            bus.publish("island:live_activity", data)
+        return data
+
+    def set_keep_awake(self, enabled: bool) -> dict:
+        with self._autorizar_operacao("sistema.keep_awake", args_meta={"enabled": bool(enabled)}):
+            ka = getattr(self, "_keep_awake", None)
+            if ka is None:
+                import keep_awake
+                ka = keep_awake.KeepAwakeController()
+                self._keep_awake = ka
+            active = bool(ka.set_enabled(bool(enabled)))
+            self._publish_live_activity(force=True)
+            return {"ok": True, "keep_awake": active}
+
+    def _verificar_transicao_mobile_bridge(self, mobile_conn: dict | None) -> None:
+        if not isinstance(mobile_conn, dict):
+            return
+        configured = bool(mobile_conn.get("configured"))
+        connected = bool(mobile_conn.get("connected"))
+        if not configured:
+            self._last_mobile_connected = None
+            return
+        prev = getattr(self, "_last_mobile_connected", None)
+        self._last_mobile_connected = connected
+        if prev is True and not connected:
+            self.publish_notice(
+                source="bridge",
+                title="Ponte Mobile desconectada",
+                message="O celular pareado perdeu a conexão com a ponte local.",
+                severity="warn",
+                clear_key="mobile_bridge_disconnected",
+                deduplicate=True,
+                ttl_ms=None,
+            )
+        elif connected and prev is False:
+            self.publish_notice(
+                source="bridge",
+                title="",
+                clear_key="mobile_bridge_disconnected",
+                clear=True,
+            )
+
+    def _ler_item_shelf(self, raw_path: str) -> dict:
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+            raise ValueError("Caminho de arquivo inválido.")
+        raw_str = raw_path.strip()
+        candidate = Path(raw_str)
+        if raw_str.startswith("\\\\") or ".." in candidate.parts:
+            raise ValueError("Travessia de caminho não permitida.")
+        if candidate.is_symlink():
+            raise ValueError("Links simbólicos não são permitidos na Shelf.")
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError("Arquivo não encontrado na Shelf.") from exc
+        if not resolved.is_file():
+            raise ValueError("Apenas arquivos regulares são aceitos na Shelf.")
+        import ferramentas
+        import tempfile
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        in_temp = resolved == temp_root or temp_root in resolved.parents
+        if not in_temp and ferramentas._protegido(resolved):
+            raise PermissionError("Caminho protegido não permitido na Shelf.")
+        if not in_temp and not ferramentas._pasta_ok(resolved):
+            raise PermissionError("Arquivo fora das pastas autorizadas para a Shelf.")
+
+        size_bytes = int(resolved.stat().st_size)
+        ext = resolved.suffix.lower()
+        image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"}
+        if ext in image_exts:
+            return {
+                "name": resolved.name,
+                "path": str(resolved),
+                "size_bytes": size_bytes,
+                "kind": "image",
+                "preview": f"[Imagem: {resolved.name} ({size_bytes} bytes)]",
+                "truncated": False,
+            }
+
+        max_bytes = 65536
+        with resolved.open("rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+        truncated = len(raw_bytes) > max_bytes or size_bytes > max_bytes
+        chunk = raw_bytes[:max_bytes]
+        if b"\x00" in chunk[:8192]:
+            return {
+                "name": resolved.name,
+                "path": str(resolved),
+                "size_bytes": size_bytes,
+                "kind": "binary",
+                "preview": f"[Arquivo binário: {resolved.name} ({size_bytes} bytes)]",
+                "truncated": False,
+            }
+
+        text: str | None
+        try:
+            text = chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+            if len(chunk) >= max_bytes:
+                for trim in (1, 2, 3):
+                    try:
+                        text = chunk[:-trim].decode("utf-8")
+                        break
+                    except UnicodeDecodeError:
+                        continue
+            if text is None:
+                if any(b < 9 or (13 < b < 32) for b in chunk[:512]):
+                    text = None
+                else:
+                    text = chunk.decode("latin-1")
+
+        if text is None:
+            return {
+                "name": resolved.name,
+                "path": str(resolved),
+                "size_bytes": size_bytes,
+                "kind": "binary",
+                "preview": f"[Arquivo binário: {resolved.name} ({size_bytes} bytes)]",
+                "truncated": False,
+            }
+
+        redacted = self._safe_redact(text)
+        return {
+            "name": resolved.name,
+            "path": str(resolved),
+            "size_bytes": size_bytes,
+            "kind": "text",
+            "preview": redacted,
+            "truncated": truncated,
+        }
+
+    def processar_shelf_drop(self, action: str, paths: list[str]) -> dict:
+        acao = str(action or "").strip().lower()
+        if acao not in {"analyze", "obsidian", "mobile"}:
+            raise ValueError("Ação de shelf inválida.")
+        if not isinstance(paths, list) or not paths or len(paths) > 5:
+            raise ValueError("Envie entre 1 e 5 arquivos para a Shelf.")
+
+        sec = self._obter_seguranca()
+        cls_shelf = sec.Classificacao(
+            sec.MEDIO,
+            f"shelf.{acao}",
+            True,
+            resumo=f"processar {len(paths)} arquivo(s) na Shelf ({acao})",
+        )
+        confirmar = (
+            getattr(self, "_confirmar", None)
+            if (hasattr(self, "_events") or "_confirmar" in getattr(self, "__dict__", {}))
+            else None
+        )
+        with sec.autorizar_escopo(
+            cls_shelf,
+            f"island.shelf.{acao}",
+            args={"action": acao, "count": len(paths)},
+            confirmar=confirmar,
+            origem="desktop",
+        ):
+            itens = [self._ler_item_shelf(p) for p in paths]
+            nomes = ", ".join(item["name"] for item in itens)
+            bus = getattr(self, "_event_bus", None)
+
+            if acao == "analyze":
+                blocos = []
+                orcamento = max(400, (3600 // max(1, len(itens))))
+                for item in itens:
+                    cab = f"Arquivo: {item['name']} ({item['size_bytes']} bytes)"
+                    if item["truncated"]:
+                        cab += " [truncado a 64 KB]"
+                    trecho = item["preview"][:orcamento]
+                    blocos.append(f"{cab}\n{trecho}")
+                prompt = (
+                    f"Analise os arquivos recebidos na Ilha ({nomes}):\n\n"
+                    + "\n\n---\n\n".join(blocos)
+                )[:4000]
+                submit_res = self.submit_command(prompt)
+                res = {
+                    "ok": True,
+                    "action": "analyze",
+                    "count": len(itens),
+                    "names": [i["name"] for i in itens],
+                    "message": f"Analisando {nomes}...",
+                    "queued": submit_res.get("queued", True) if isinstance(submit_res, dict) else True,
+                }
+                if bus is not None:
+                    bus.publish("island:shelf_drop", res)
+                return res
+
+            if acao == "obsidian":
+                import datetime
+                import obsidian
+                if not obsidian.ativo():
+                    res = {
+                        "ok": False,
+                        "action": "obsidian",
+                        "count": len(itens),
+                        "names": [i["name"] for i in itens],
+                        "error": "Cofre Obsidian não está ativo ou configurado.",
+                    }
+                    if bus is not None:
+                        bus.publish("island:shelf_drop", res)
+                    return res
+                agora = datetime.datetime.now()
+                nota = f"Inbox/Shelf {agora:%Y-%m-%d %H%M%S_%f}"
+                partes = [f"# Captura da Ilha ({agora:%d/%m/%Y %H:%M})", ""]
+                for item in itens:
+                    partes.append(f"## {item['name']} ({item['kind']}, {item['size_bytes']} bytes)")
+                    if item["truncated"]:
+                        partes.append("_Conteúdo truncado para 64 KB._")
+                    partes.append("")
+                    if item["kind"] == "text":
+                        partes.append("```")
+                        partes.append(item["preview"][:16000])
+                        partes.append("```")
+                    else:
+                        partes.append(item["preview"])
+                    partes.append("")
+                criado = obsidian.criar(nota, "\n".join(partes), sources=[i["name"] for i in itens])
+                res = {
+                    "ok": True,
+                    "action": "obsidian",
+                    "count": len(itens),
+                    "names": [i["name"] for i in itens],
+                    "note_path": str(criado),
+                    "message": f"Salvo no cofre Obsidian: {nota}",
+                }
+                if bus is not None:
+                    bus.publish("island:shelf_drop", res)
+                return res
+
+            # acao == "mobile": nunca aciona IA remota no desktop nem delega para IA mobile; apenas envia nota via ponte.
+            import mobile_bridge
+            partes_nota = [f"Shelf Desktop ({nomes}):"]
+            for item in itens:
+                trecho = item["preview"][:700]
+                partes_nota.append(f"- {item['name']}: {trecho}")
+            note_text = self._safe_redact("\n".join(partes_nota))[:2000]
+            try:
+                mobile_bridge.get_bridge().enqueue_and_wait(
+                    "NOTE",
+                    {"text": note_text, "source": "desktop_shelf"},
+                    timeout_s=4.0,
+                )
+                res = {
+                    "ok": True,
+                    "action": "mobile",
+                    "count": len(itens),
+                    "names": [i["name"] for i in itens],
+                    "message": f"Nota enviada ao Galaxy A34 ({nomes}).",
+                }
+            except mobile_bridge.MobileBridgeError as exc:
+                friendly = "Galaxy A34 offline ou desconectado."
+                if getattr(exc, "error_code", "") not in {"device_offline", "disconnected", "timeout"}:
+                    friendly = exc.message or friendly
+                res = {
+                    "ok": False,
+                    "action": "mobile",
+                    "count": len(itens),
+                    "names": [i["name"] for i in itens],
+                    "error": friendly,
+                }
+            if bus is not None:
+                bus.publish("island:shelf_drop", res)
+            return res
 
     def _island_monitor_tick(self, agora: float | None = None) -> None:
         now = time.monotonic() if agora is None else float(agora)
@@ -1839,6 +2489,7 @@ class DesktopRuntime:
             self._last_status_pushed = dict(snap)
             self._event_bus.publish("system_status", snap)
 
+        ka = getattr(self, "_keep_awake", None)
         badges = {
             "mic_muted": bool(snap.get("microphone_paused")),
             "mic_capturing": bool(snap.get("microphone_capturing")),
@@ -1847,6 +2498,7 @@ class DesktopRuntime:
             "speaking": bool(snap.get("speaking")),
             "fullscreen": fullscreen,
             "telemetry_active": telemetry_active,
+            "keep_awake": bool(ka.active) if ka is not None else False,
         }
         if emit_telemetry:
             badges["cpu_percent"] = snap.get("cpu_percent")
@@ -1860,6 +2512,114 @@ class DesktopRuntime:
         if badges != self._last_badges_pushed:
             self._last_badges_pushed = dict(badges)
             self._event_bus.publish("island:system_badges", badges)
+
+        self._publish_live_activity()
+        self._verificar_transicao_mobile_bridge(snap.get("mobile_connection"))
+
+        media_playing = bool(snap.get("media_session") and snap["media_session"].get("playing"))
+        if media_playing and visible and not fullscreen:
+            try:
+                import audio_apps
+                pico = float(audio_apps.obter_pico_saida_wasapi())
+            except Exception:
+                pico = 0.0
+            self._on_media_update(snap.get("media_session") or {}, audio_level=pico)
+
+    def _on_media_update(self, media: dict, *, audio_level: float = 0.0) -> None:
+        bus = getattr(self, "_event_bus", None)
+        if bus is None or not isinstance(media, dict):
+            return
+        title = str(media.get("title") or "").strip()
+        payload = {
+            "active": bool(title),
+            "playing": bool(media.get("playing")),
+            "title": title,
+            "artist": str(media.get("artist") or "").strip(),
+            "album": str(media.get("album") or "").strip(),
+            "app": str(media.get("app") or "").strip(),
+            "cover_data_url": str(media.get("cover_data_url") or ""),
+            "audio_level": round(max(0.0, min(1.0, float(audio_level or 0.0))), 3),
+        }
+        if payload != getattr(self, "_last_media_live", None):
+            self._last_media_live = dict(payload)
+            bus.publish("island:media_live", payload)
+
+    def audio_mixer_status(self) -> dict:
+        import audio_apps
+        mestre = audio_apps.obter_volume_mestre()
+        apps_res = audio_apps.listar_volumes_apps_dados()
+        mic_muted = bool(self._main is not None and self._main.pausado.is_set())
+        return {
+            "ok": bool(mestre.get("ok") or apps_res.get("ok")),
+            "master_volume": int(mestre.get("volume", 50)),
+            "master_muted": bool(mestre.get("muted", False)),
+            "mic_muted": mic_muted,
+            "apps": list(apps_res.get("apps") or []),
+        }
+
+    def audio_mixer_set(self, payload: dict) -> dict:
+        import audio_apps
+        if not isinstance(payload, dict):
+            raise ValueError("Payload do mixer inválido.")
+        target = str(payload.get("target") or "").strip()
+        if not target or len(target) > 120:
+            raise ValueError("Alvo de áudio inválido.")
+        volume = payload.get("volume")
+        muted = payload.get("muted")
+        if volume is not None and (type(volume) is not int or not 0 <= volume <= 100):
+            raise ValueError("Volume deve estar entre 0 e 100.")
+        if muted is not None and type(muted) is not bool:
+            raise ValueError("Estado de mudo inválido.")
+        if volume is None and muted is None:
+            raise ValueError("Informe volume ou muted.")
+
+        with self._autorizar_operacao(
+            "audio.mixer",
+            args_meta={"target": target},
+            derivar=frozenset({"microphone.pause"}),
+        ):
+            if target == "master":
+                if volume is not None:
+                    audio_apps.definir_volume_mestre(volume)
+                if muted is not None:
+                    audio_apps.definir_mudo_mestre(muted)
+            elif target == "mic":
+                if muted is not None:
+                    self.set_microphone_paused(muted)
+            else:
+                if volume is not None:
+                    audio_apps.controlar_volume_app(target, nivel=volume, acao="definir")
+                if muted is not None:
+                    audio_apps.controlar_volume_app(target, acao=("mutar" if muted else "desmutar"))
+            return self.audio_mixer_status()
+
+    def media_control(self, action: str) -> dict:
+        acao = str(action or "").strip().lower()
+        mapa_acoes = {"play_pause": "pausar", "next": "proxima", "previous": "anterior"}
+        if acao not in mapa_acoes:
+            raise ValueError("Ação de mídia inválida.")
+        import ferramentas
+        ferramentas.executar("controlar_midia", {"acao": mapa_acoes[acao]}, self._confirmar, "desktop")
+        return {"ok": True, "action": acao}
+
+    def media_lyrics(self) -> dict:
+        import letras_lrclib
+        import midia_windows
+        atual = midia_windows.estado_atual() or {}
+        return letras_lrclib.buscar_letra(
+            str(atual.get("title") or ""),
+            str(atual.get("artist") or ""),
+            str(atual.get("album") or ""),
+        )
+
+    def get_skills_graph(self) -> dict:
+        cached = getattr(self, "_skills_graph_cache", None)
+        if cached is not None:
+            return cached
+        import habilidades_grafo
+        graph = habilidades_grafo.build_skills_graph()
+        self._skills_graph_cache = graph
+        return graph
 
     def _island_monitor_loop(self) -> None:
         while not self._stop.wait(0.5):
@@ -1882,15 +2642,35 @@ class DesktopRuntime:
             pass
         return events
 
-    def answer_confirmation(self, request_id: str, approved: bool, pin: str | None = None) -> bool:
+    def answer_confirmation(
+        self,
+        request_id: str,
+        approved: bool,
+        pin: str | None = None,
+        operation_digest: str | None = None,
+    ) -> bool:
         if not isinstance(request_id, str) or type(approved) is not bool:
             return False
         if pin is not None and not isinstance(pin, str):
             return False
+        if operation_digest is not None and not isinstance(operation_digest, str):
+            return False
+        if not hasattr(self, "_pending_lock"):
+            self._pending_lock = threading.Lock()
+        if not hasattr(self, "_pending"):
+            self._pending = {}
         with self._pending_lock:
             pending = self._pending.get(request_id)
-            if pending is None or pending["expired"] or pending["event"].is_set():
+            if pending is None or pending.get("expired") or pending.get("consumed") or pending["event"].is_set():
                 return False
+            expected_digest = str(pending.get("operation_digest") or "")
+            if expected_digest:
+                if approved is True:
+                    if not operation_digest or not hmac.compare_digest(operation_digest, expected_digest):
+                        return False
+                elif operation_digest is not None and not hmac.compare_digest(operation_digest, expected_digest):
+                    return False
+            pending["consumed"] = True
             pending["approved"] = approved
             pending["pin"] = pin if approved else None
             pending["event"].set()
@@ -1900,52 +2680,85 @@ class DesktopRuntime:
         request_id = uuid.uuid4().hex
         risk = str(pedido.get("risco", "")).upper()
         desbloqueada = sessao.estado()["desbloqueada"]
-        requires_pin = (risk == "CRITICO" or bool(pedido.get("exige_pin"))) and not desbloqueada
+        requires_pin = (risk == "CRITICO" or bool(pedido.get("exige_pin"))) or (not desbloqueada and risk == "CRITICO")
+        if not desbloqueada and bool(pedido.get("exige_pin")):
+            requires_pin = True
+        op_digest = str(pedido.get("operation_digest") or "")
+        session_epoch = str(pedido.get("session_epoch") or sessao.epoch_atual() or "")
         pending = {
             "event": threading.Event(),
             "approved": False,
             "pin": None,
             "expired": False,
+            "consumed": False,
             "pedido": pedido,
             "requires_pin": requires_pin,
+            "operation_digest": op_digest,
+            "session_epoch": session_epoch,
         }
+        if not hasattr(self, "_pending_lock"):
+            self._pending_lock = threading.Lock()
+        if not hasattr(self, "_pending"):
+            self._pending = {}
         with self._pending_lock:
             self._pending[request_id] = pending
-        self._emit_event({
+        ev = {
             "type": "confirmation_request",
             "request_id": request_id,
             "message": str(message)[:1000],
             "risk": risk,
             "requires_pin": requires_pin,
-        })
+        }
+        if op_digest:
+            ev["operation_digest"] = op_digest
+        self._emit_event(ev)
+        sec_mod = self._security if self._security is not None else importlib.import_module("seguranca")
         try:
-            timeout = max(0.0, float(self._security.timeout("confirmacao_teclado")))
+            timeout = max(0.0, float(sec_mod.timeout("confirmacao_teclado")))
         except Exception:
             timeout = 20.0
         answered = pending["event"].wait(timeout)
         with self._pending_lock:
             if not answered:
                 pending["expired"] = True
+                pending["consumed"] = True
             self._pending.pop(request_id, None)
             approved = pending["approved"] if answered else False
             pin = pending["pin"]
             pending["pin"] = None
-        if not answered or not approved:
-            return False if answered else None
-        if requires_pin:
-            try:
-                valid = bool(pin) and bool(self._security.pin_valido(pin))
-            except Exception:
-                valid = False
-            if not valid:
+        try:
+            if not answered or not approved:
+                return False if answered else None
+            if session_epoch:
+                if not sessao.esta_desbloqueada():
+                    return False
+                if hasattr(sessao, "epoch_atual") and sessao.epoch_atual() != session_epoch:
+                    return False
+            if requires_pin:
                 try:
-                    self._security.log_seg(
-                        pedido.get("origem", "desktop"), pedido.get("acao", ""), risk,
-                        "DENY", "pin_invalid_or_missing")
+                    if hasattr(sec_mod, "verificar_pin_com_lockout"):
+                        valid, pin_reason = sec_mod.verificar_pin_com_lockout(pin, ARQUIVO_SESSAO)
+                    else:
+                        valid = bool(pin) and bool(sec_mod.pin_valido(pin))
+                        pin_reason = "ok" if valid else "pin_invalid_or_missing"
                 except Exception:
-                    pass
-                return False
-        return True
+                    valid = False
+                    pin_reason = "pin_invalid_or_missing"
+                if not valid:
+                    try:
+                        sec_mod.log_seg(
+                            pedido.get("origem", "desktop"),
+                            pedido.get("acao", ""),
+                            risk,
+                            "DENY",
+                            pin_reason,
+                        )
+                    except Exception:
+                        pass
+                    return False
+            return True
+        finally:
+            pin = None
 
     _DEDUP_NOTIFICACAO_S = 2.0
 
@@ -2105,6 +2918,43 @@ class DesktopRuntime:
                 self._speech_thread.start()
             self._speech_queue.put(("notificacao" if notificacao else "resposta", texto))
 
+    def _perfil_ativo_id(self) -> str:
+        try:
+            import personalidade
+            if callable(getattr(personalidade, "perfil_ativo_id", None)):
+                return str(personalidade.perfil_ativo_id() or "ultron")
+            return str((personalidade.carregar() or {}).get("perfil") or "ultron")
+        except Exception:
+            return "ultron"
+
+    def _publish_ai_stream(
+        self,
+        operation_id: str,
+        phase: str,
+        *,
+        delta: str = "",
+        text: str = "",
+        route: str = "cloud",
+        core_state: str = "streaming",
+    ) -> None:
+        bus = getattr(self, "_event_bus", None)
+        if bus is None:
+            return
+        norm_route = "fast_path" if str(route or "").strip().lower() == "fast_path" else "cloud"
+        bus.publish(
+            "island:ai_stream",
+            {
+                "operation_id": str(operation_id or ""),
+                "phase": str(phase or "delta"),
+                "delta": str(delta or "")[:1000],
+                "text": str(text or "")[:2000],
+                "core_state": str(core_state or "streaming"),
+                "route": norm_route,
+                "badge": "LOCAL // FAST-PATH" if norm_route == "fast_path" else "",
+                "profile": self._perfil_ativo_id(),
+            },
+        )
+
     def _command_loop(self) -> None:
         while True:
             item = self._commands.get()
@@ -2113,6 +2963,7 @@ class DesktopRuntime:
             operation_id, tipo, valor = item
             workflow_id = valor if tipo == "fluxo" else None
             falou_no_stream = False
+            route_used = "cloud"
             if self._stop.is_set():
                 try:
                     import personalidade
@@ -2130,16 +2981,19 @@ class DesktopRuntime:
                     except Exception:
                         pass
                     response = self._error
-            elif self._voz_habilitada(notificacao=False) and callable(getattr(self._cerebro, "processar_stream", None)):
+            elif callable(getattr(self._cerebro, "processar_stream", None)):
+                self._publish_ai_stream(operation_id, "start", route="cloud", core_state="thinking")
                 try:
-                    import voz
                     frases, finalizar = self._cerebro.processar_stream(valor, self._confirmar, "desktop")
+                    route_used = str(getattr(frases, "route", "cloud") or "cloud")
                     stream_self = self
 
                     class _StreamPartes:
-                        def __init__(self, origem):
+                        def __init__(self, origem, rota):
                             self._origem = origem
+                            self._rota = rota
                             self.emitidas = 0
+                            self.acumulado = ""
 
                         @property
                         def registro(self):
@@ -2149,20 +3003,43 @@ class DesktopRuntime:
                             for trecho in self._origem:
                                 if stream_self._stop.is_set():
                                     break
-                                if str(trecho or "").strip():
+                                pedaco = str(trecho or "")
+                                if pedaco.strip():
                                     self.emitidas += 1
+                                    self.acumulado = (self.acumulado + " " + pedaco.strip()).strip() if self.acumulado else pedaco.strip()
+                                    stream_self._publish_ai_stream(
+                                        operation_id,
+                                        "delta",
+                                        delta=pedaco,
+                                        text=self.acumulado,
+                                        route=self._rota,
+                                        core_state="streaming",
+                                    )
                                 yield trecho
 
-                    stream_wrapper = _StreamPartes(frases)
-                    try:
-                        voz.falar_partes(stream_wrapper, eco=0.2)
-                    except Exception as erro_voz:
+                    stream_wrapper = _StreamPartes(frases, route_used)
+                    voz_ativa = self._voz_habilitada(notificacao=False)
+                    if voz_ativa:
                         try:
-                            self._security.log.warning(f"Voz em streaming falhou: {type(erro_voz).__name__}")
-                        except Exception:
-                            self._registrar_falha("voz.falar_partes", erro_voz)
+                            import voz
+                            voz.falar_partes(stream_wrapper, eco=0.2)
+                        except Exception as erro_voz:
+                            try:
+                                self._security.log.warning(f"Voz em streaming falhou: {type(erro_voz).__name__}")
+                            except Exception:
+                                self._registrar_falha("voz.falar_partes", erro_voz)
+                    else:
+                        for _ in stream_wrapper:
+                            pass
                     response = finalizar()
-                    falou_no_stream = stream_wrapper.emitidas > 0 and not getattr(frases, "resposta_pos_stream", False)
+                    falou_no_stream = voz_ativa and stream_wrapper.emitidas > 0 and not getattr(frases, "resposta_pos_stream", False)
+                    self._publish_ai_stream(
+                        operation_id,
+                        "done",
+                        text=str(response or ""),
+                        route=route_used,
+                        core_state="idle",
+                    )
                 except Exception:
                     self._error = "Falha ao processar um comando do Desktop."
                     try:
@@ -2170,9 +3047,12 @@ class DesktopRuntime:
                     except Exception:
                         pass
                     response = self._error
+                    self._publish_ai_stream(operation_id, "error", text=response, route="cloud", core_state="error")
             else:
+                self._publish_ai_stream(operation_id, "start", route="cloud", core_state="thinking")
                 try:
                     response = self._cerebro.processar(valor, self._confirmar, "desktop")
+                    self._publish_ai_stream(operation_id, "done", text=str(response or ""), route="cloud", core_state="idle")
                 except Exception:
                     self._error = "Falha ao processar um comando do Desktop."
                     try:
@@ -2180,13 +3060,14 @@ class DesktopRuntime:
                     except Exception:
                         pass
                     response = self._error
+                    self._publish_ai_stream(operation_id, "error", text=response, route="cloud", core_state="error")
             # O painel já mostrou os comandos digitados; registra o acionamento
             # do fluxo sem pedir ao modelo para interpretar seu identificador.
             texto_usuario = f"Executar fluxo: {workflow_id}" if workflow_id else valor
             self._registrar_conversa("user", texto_usuario, "texto", emitir=False)
             self._registrar_conversa("assistant", response, "texto", emitir=False)
             evento = {"type": "command_result", "operation_id": operation_id,
-                      "response": response}
+                      "response": response, "execution_route": route_used}
             if workflow_id is not None:
                 evento["workflow_id"] = workflow_id
             self._emit_event(evento)
@@ -2220,12 +3101,16 @@ class DesktopRuntime:
 
     def atualizar_config_bloco1(self, dados: dict) -> dict:
         import disco_ops
-        nova_cfg = disco_ops.salvar_config_bloco1(dados)
-        return {"sucesso": True, "config": nova_cfg}
+        campos = sorted(str(k) for k in (dados or {}))[:20] if isinstance(dados, dict) else []
+        with self._autorizar_operacao("bloco1.config", args_meta={"campos": campos}):
+            nova_cfg = disco_ops.salvar_config_bloco1(dados)
+            return {"sucesso": True, "config": nova_cfg}
 
     def executar_acao_bloco1(self, acao: str, params: dict | None = None) -> dict:
         import disco_ops
-        params = params or {}
+        import ferramentas
+        import seguranca
+        params = dict(params or {})
         acoes = {
             "organizar_pdf": lambda: disco_ops.organizar_pdf_downloads(params.get("pasta", "~/Downloads"), params.get("aplicar", True)),
             "extrair_instalador": lambda: disco_ops.extrair_e_limpar_instalador(params.get("arquivo", ""), params.get("destino", ""), params.get("apagar_origem", False)),
@@ -2241,9 +3126,39 @@ class DesktopRuntime:
         fn = acoes.get(acao)
         if not fn:
             return {"sucesso": False, "erro": f"Ação desconhecida: {acao}"}
+        for chave_path in ("pasta", "arquivo", "destino", "alvo", "origem"):
+            val = str(params.get(chave_path) or "").strip()
+            if val and (ferramentas._protegido(val) or not ferramentas._pasta_ok(val)):
+                return {"sucesso": False, "erro": "Caminho protegido ou fora das pastas permitidas."}
+        unidade = str(params.get("unidade") or "").strip()
+        if acao == "ejetar_usb" and unidade and unidade[0].upper() == "C":
+            return {"sucesso": False, "erro": "Unidade do sistema protegida."}
+        mapa_risco = {
+            "organizar_pdf": (seguranca.MEDIO, "arquivo.organizar_pdf", True),
+            "extrair_instalador": (seguranca.ALTO, "arquivo.extrair_instalador", False),
+            "limpar_duplicados": (seguranca.ALTO if params.get("executar") else seguranca.BAIXO, "arquivo.limpar_duplicados", not bool(params.get("executar"))),
+            "limpar_disco": (seguranca.ALTO if params.get("executar", True) else seguranca.BAIXO, "disco.limpar", not bool(params.get("executar", True))),
+            "converter_imagens": (seguranca.MEDIO, "imagem.converter", True),
+            "arquivar_projetos": (seguranca.ALTO if params.get("executar") else seguranca.BAIXO, "projeto.arquivar", not bool(params.get("executar"))),
+            "backup_incremental": (seguranca.ALTO, "backup.executar", False),
+            "arquivar_capturas": (seguranca.MEDIO if params.get("executar", True) else seguranca.BAIXO, "desktop.arquivar_capturas", not bool(params.get("executar", True))),
+            "corrigir_permissoes": (seguranca.ALTO, "permissao.corrigir", False),
+            "ejetar_usb": (seguranca.MEDIO, "usb.ejetar", False),
+        }
+        risco, op, allow = mapa_risco[acao]
+        sec_bloco1 = self._obter_seguranca()
+        cls = sec_bloco1.Classificacao(risco, op, allow, resumo=f"executar ação de disco '{acao}'")
+        confirmar = (
+            getattr(self, "_confirmar", None)
+            if (hasattr(self, "_events") or "_confirmar" in getattr(self, "__dict__", {}))
+            else None
+        )
         try:
-            resultado = fn()
-            return {"sucesso": True, "resultado": resultado}
+            with sec_bloco1.autorizar_escopo(cls, f"bloco1.{acao}", args=params, confirmar=confirmar, origem="desktop"):
+                resultado = fn()
+                return {"sucesso": True, "resultado": resultado}
+        except sec_bloco1.AcaoNegadaError as exc:
+            return {"sucesso": False, "erro": f"Ação bloqueada ou cancelada ({exc.motivo})."}
         except Exception as e:
             return {"sucesso": False, "erro": str(e)}
 
@@ -2264,12 +3179,15 @@ class DesktopRuntime:
 
     def atualizar_config_bloco2(self, dados: dict) -> dict:
         import processos_ops
-        nova_cfg = processos_ops.salvar_config_bloco2(dados)
-        return {"sucesso": True, "config": nova_cfg}
+        campos = sorted(str(k) for k in (dados or {}))[:20] if isinstance(dados, dict) else []
+        with self._autorizar_operacao("bloco2.config", args_meta={"campos": campos}):
+            nova_cfg = processos_ops.salvar_config_bloco2(dados)
+            return {"sucesso": True, "config": nova_cfg}
 
     def executar_acao_bloco2(self, acao: str, params: dict | None = None) -> dict:
         import processos_ops
-        params = params or {}
+        import seguranca
+        params = dict(params or {})
         acoes = {
             "suspender_abas": lambda: processos_ops.suspender_abas_pesadas(params.get("limite_mb", 500), params.get("desuspender", False), params.get("simular", False)),
             "matar_travados": lambda: processos_ops.encerrar_processos_travados(params.get("matar", True)),
@@ -2285,9 +3203,260 @@ class DesktopRuntime:
         fn = acoes.get(acao)
         if not fn:
             return {"sucesso": False, "erro": f"Ação desconhecida: {acao}"}
+        agressivo = bool(params.get("agressivo", False))
+        startup_acao = str(params.get("acao") or "auditar").strip().lower()
+        mapa_risco2 = {
+            "suspender_abas": (seguranca.BAIXO if params.get("simular") else seguranca.MEDIO, "processo.suspender_abas", bool(params.get("simular"))),
+            "matar_travados": (seguranca.ALTO if params.get("matar", True) else seguranca.BAIXO, "processo.encerrar_travados", not bool(params.get("matar", True))),
+            "plano_energia": (seguranca.MEDIO, "energia.plano", True),
+            "otimizar_cpu": (seguranca.BAIXO, "processo.otimizar_cpu", True),
+            "proteger_temperatura": (seguranca.BAIXO if params.get("simular") else seguranca.MEDIO, "hardware.temperatura", bool(params.get("simular"))),
+            "guardiao_startup": (seguranca.BAIXO if startup_acao == "auditar" else seguranca.ALTO, "sistema.startup", startup_acao == "auditar"),
+            "otimizar_janela_ativa": (seguranca.BAIXO, "processo.prioridade", True),
+            "limpar_ram": (seguranca.ALTO if agressivo else seguranca.BAIXO, "memoria.purgar", not agressivo),
+            "ajustar_display": (seguranca.BAIXO, "display.ajustar", True),
+            "bluetooth_ocioso": (seguranca.BAIXO if not params.get("executar", True) else seguranca.MEDIO, "bluetooth.desconectar", not bool(params.get("executar", True))),
+        }
+        risco, op, allow = mapa_risco2[acao]
+        sec_bloco2 = self._obter_seguranca()
+        cls = sec_bloco2.Classificacao(risco, op, allow, resumo=f"executar ação de sistema '{acao}'")
+        confirmar = (
+            getattr(self, "_confirmar", None)
+            if (hasattr(self, "_events") or "_confirmar" in getattr(self, "__dict__", {}))
+            else None
+        )
         try:
-            resultado = fn()
-            return {"sucesso": True, "resultado": resultado}
+            with sec_bloco2.autorizar_escopo(cls, f"bloco2.{acao}", args=params, confirmar=confirmar, origem="desktop"):
+                resultado = fn()
+                return {"sucesso": True, "resultado": resultado}
+        except sec_bloco2.AcaoNegadaError as exc:
+            return {"sucesso": False, "erro": f"Ação bloqueada ou cancelada ({exc.motivo})."}
         except Exception as e:
             return {"sucesso": False, "erro": str(e)}
+
+    # ---- P0.2: Onboarding Profissional & Diagnóstico Estruturado
+    @staticmethod
+    def _onboarding_path() -> Path:
+        return getattr(config, "ARQUIVO_ONBOARDING", getattr(config, "DIR_DADOS", config.BASE / "dados") / "onboarding.json")
+
+    def _ler_onboarding_estado(self) -> dict:
+        padrao = {
+            "completed": False,
+            "reopened": False,
+            "diagnostic_mode": False,
+            "legacy_upgraded": False,
+            "primary_provider": "",
+            "skipped_steps": [],
+            "completed_at": None,
+        }
+        arq = self._onboarding_path()
+        if not arq.is_file():
+            return padrao
+        try:
+            raw = json.loads(arq.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                padrao.update({k: v for k, v in raw.items() if k in padrao})
+        except (OSError, ValueError, TypeError):
+            pass
+        return padrao
+
+    def _gravar_onboarding_estado(self, dados: dict) -> dict:
+        arq = self._onboarding_path()
+        arq.parent.mkdir(parents=True, exist_ok=True)
+        tmp = arq.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, arq)
+        return dados
+
+    @staticmethod
+    def _tem_alguma_chave_ia() -> bool:
+        try:
+            import cofre
+            st = cofre.status()
+            if any(bool(st.get(p)) for p in config.PROVEDORES):
+                return True
+        except Exception:
+            pass
+        return any(bool(config.CHAVES.get(p)) for p in config.PROVEDORES)
+
+    def onboarding_open_for_setup(self) -> bool:
+        return not bool(self.onboarding_status().get("completed", False))
+
+    def onboarding_status(self) -> dict:
+        import cofre
+        import seguranca
+        arq = self._onboarding_path()
+        estado = self._ler_onboarding_estado()
+        tem_chave = self._tem_alguma_chave_ia()
+        try:
+            tem_pin = bool(seguranca.pin_configurado())
+        except Exception:
+            tem_pin = False
+        if not getattr(self, "_onboarding_legacy_checked", False):
+            self._onboarding_legacy_checked = True
+            if not arq.is_file() and not estado.get("completed") and (tem_chave or tem_pin):
+                estado["completed"] = True
+                estado["legacy_upgraded"] = True
+                estado["diagnostic_mode"] = not tem_chave
+                estado["completed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                try:
+                    self._gravar_onboarding_estado(estado)
+                except OSError:
+                    pass
+        st_cofre = cofre.status()
+        bio = self._biometria()
+        try:
+            hello = bio.disponivel() if bio else {"disponivel": False}
+        except Exception:
+            hello = {"disponivel": False}
+        providers = [p for p in config.PROVEDORES if st_cofre.get(p) or config.CHAVES.get(p)]
+        return {
+            "completed": bool(estado.get("completed", False)),
+            "reopened": bool(estado.get("reopened", False)),
+            "diagnostic_mode": bool(estado.get("diagnostic_mode", False)) or (not tem_chave),
+            "legacy_upgraded": bool(estado.get("legacy_upgraded", False)),
+            "has_ai_key": tem_chave,
+            "primary_provider": str(estado.get("primary_provider") or (config.PROVEDORES[0] if config.PROVEDORES else "gemini")),
+            "providers_configured": providers,
+            "has_pin": tem_pin,
+            "hello_available": bool(hello.get("disponivel")),
+            "microphone": self._microphone_preference or {"id": None, "name": "Padrão do sistema"},
+            "skipped_steps": list(estado.get("skipped_steps") or []),
+        }
+
+    def onboarding_set_provider(self, provider: str, api_key: str = "", make_primary: bool = True) -> dict:
+        import cofre
+        prov = str(provider or "").strip().lower()
+        if prov not in cofre.PROVEDORES:
+            raise ValueError("Provedor de IA não suportado.")
+        chave = str(api_key or "").strip()
+        try:
+            with self._autorizar_operacao(
+                "onboarding.provider",
+                args_meta={"provider": prov, "tem_chave": bool(chave)},
+                contexto={"tem_chave": bool(chave)},
+                permitir_setup=True,
+            ):
+                if chave:
+                    cofre.guardar(prov, chave)
+                if make_primary and hasattr(config, "definir_provedor_primario"):
+                    config.definir_provedor_primario(prov)
+                estado = self._ler_onboarding_estado()
+                estado["primary_provider"] = prov
+                if self._tem_alguma_chave_ia():
+                    estado["diagnostic_mode"] = False
+                self._gravar_onboarding_estado(estado)
+                return {
+                    "ok": True,
+                    "provider": prov,
+                    "primary": config.PROVEDORES[0] if config.PROVEDORES else prov,
+                    "cofre": cofre.status(),
+                    "status": self.onboarding_status(),
+                }
+        finally:
+            chave = ""
+
+    def onboarding_test_ai(self, provider: str | None = None) -> dict:
+        import cofre
+        prov = str(provider or (config.PROVEDORES[0] if config.PROVEDORES else "gemini")).strip().lower()
+        if prov not in cofre.PROVEDORES:
+            raise ValueError("Provedor de IA não suportado.")
+        with self._autorizar_operacao("onboarding.test_ai", args_meta={"provider": prov}, permitir_setup=True):
+            chave = cofre.obter(prov) or config.CHAVES.get(prov, "")
+            if not chave:
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "latency_ms": None,
+                    "mensagem": f"{prov}: nenhuma chave configurada no cofre.",
+                    "resposta": "",
+                }
+            t0 = time.monotonic()
+            try:
+                from openai import OpenAI
+                cliente = OpenAI(api_key=chave, base_url=config.URLS[prov], timeout=15)
+                modelo = config.MODELOS.get(prov) or "gpt-4o-mini"
+                resp = cliente.chat.completions.create(
+                    model=modelo,
+                    messages=[{"role": "user", "content": "Responda apenas: OK"}],
+                    max_tokens=8,
+                )
+                latency_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+                texto = ""
+                if getattr(resp, "choices", None):
+                    msg = getattr(resp.choices[0], "message", None)
+                    texto = str(getattr(msg, "content", "") or "").strip()
+                return {
+                    "ok": True,
+                    "provider": prov,
+                    "model": modelo,
+                    "latency_ms": latency_ms,
+                    "mensagem": f"{prov}: conectividade e inferência validadas em {latency_ms} ms.",
+                    "resposta": self._safe_redact(texto)[:120],
+                }
+            except Exception as erro:
+                latency_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "latency_ms": latency_ms,
+                    "mensagem": f"{prov}: falha na conexão ou autenticação ({type(erro).__name__}).",
+                    "resposta": "",
+                }
+
+    def onboarding_set_pin(self, pin: str, current_pin: str | None = None) -> dict:
+        import cofre
+        sec = self._obter_seguranca()
+        novo = str(pin or "").strip()
+        try:
+            if len(novo) < 6 or len(novo) > 64 or any(ch.isspace() for ch in novo):
+                raise ValueError("O PIN deve ter entre 6 e 64 caracteres sem espaços.")
+            ja_configurado = bool(sec.pin_configurado())
+            if ja_configurado:
+                ok_atual, motivo_atual = sec.verificar_pin_com_lockout(current_pin, ARQUIVO_SESSAO)
+                if not ok_atual:
+                    if motivo_atual == "pin_locked_out":
+                        raise PermissionError("Muitas tentativas de PIN incorretas. Aguarde antes de tentar novamente.")
+                    raise PermissionError("PIN atual inválido ou ausente.")
+            with self._autorizar_operacao(
+                "onboarding.pin",
+                args_meta={"acao": "alterar_pin" if ja_configurado else "definir_pin"},
+                contexto={"pin_configurado": ja_configurado},
+                permitir_setup=True,
+            ):
+                pin_hash = sec.gerar_pin_hash(novo)
+                cofre.guardar_pin_hash(pin_hash)
+                if not sessao.esta_desbloqueada() and self.onboarding_open_for_setup():
+                    sessao.desbloquear("pin")
+                return {"ok": True, "has_pin": True, "status": self.onboarding_status()}
+        finally:
+            novo = None
+            current_pin = None
+
+    def onboarding_complete(self, diagnostic_mode: bool = False, skipped_steps: list[str] | None = None) -> dict:
+        with self._autorizar_operacao(
+            "onboarding.complete",
+            args_meta={"diagnostic_mode": bool(diagnostic_mode)},
+            permitir_setup=True,
+        ):
+            estado = self._ler_onboarding_estado()
+            tem_chave = self._tem_alguma_chave_ia()
+            estado["completed"] = True
+            estado["reopened"] = False
+            estado["diagnostic_mode"] = bool(diagnostic_mode) or (not tem_chave)
+            estado["skipped_steps"] = [str(s)[:40] for s in (skipped_steps or [])][:10]
+            estado["completed_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            self._gravar_onboarding_estado(estado)
+            return {"ok": True, "status": self.onboarding_status()}
+
+    def onboarding_reopen(self) -> dict:
+        with self._autorizar_operacao("onboarding.reopen"):
+            estado = self._ler_onboarding_estado()
+            estado["reopened"] = True
+            self._gravar_onboarding_estado(estado)
+            return {"ok": True, "status": self.onboarding_status()}
+
+    def diagnostics_report(self) -> dict:
+        import diagnostico
+        return diagnostico.diagnosticar_estruturado(self)
 

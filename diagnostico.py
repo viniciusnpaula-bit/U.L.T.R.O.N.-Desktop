@@ -146,6 +146,103 @@ def diagnosticar():
     return [_executar(nome, verificar) for nome, verificar in verificacoes]
 
 
+def diagnosticar_estruturado(runtime=None) -> dict:
+    """Retorna diagnóstico estruturado distinguindo componentes essenciais e integrações opcionais."""
+    _ = runtime
+    import sqlite3
+    import config
+    import seguranca
+
+    def _item(item_id: str, nome: str, fn) -> dict:
+        _, ok, detalhe = _executar(nome, fn)
+        return {"id": item_id, "nome": nome, "ok": bool(ok), "detalhe": str(detalhe)}
+
+    def _cofre_ok() -> str:
+        import cofre
+        if cofre._dpapi_disponivel():
+            return "Cofre DPAPI + AES-256-GCM operacional no Windows."
+        return "Cofre carregável (DPAPI indisponível fora do Windows)."
+
+    def _sqlite_ok() -> str:
+        db_path = Path(getattr(config, "ARQUIVO_BANCO", BASE / "dados" / "ultron.db"))
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=2.0)
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+        return f"Banco SQLite acessível em {db_path.name}."
+
+    def _seguranca_ok() -> str:
+        tem_pin = bool(seguranca.pin_configurado())
+        hello_disp = False
+        try:
+            import biometria
+            hello_disp = bool(biometria.disponivel().get("disponivel"))
+        except Exception:
+            hello_disp = False
+        if not tem_pin and not hello_disp:
+            raise RuntimeError("Configure um PIN ou Windows Hello para proteger o acesso.")
+        metodos = []
+        if hello_disp:
+            metodos.append("Windows Hello")
+        if tem_pin:
+            metodos.append("PIN PBKDF2-SHA256")
+        return "Autenticação ativa: " + " + ".join(metodos) + "."
+
+    obrigatorios = [
+        _item("python", "Runtime Python", _python),
+        _item("dependencias", "Dependências essenciais", _dependencias),
+        _item("cofre", "Cofre DPAPI", _cofre_ok),
+        _item("sqlite", "Banco SQLite", _sqlite_ok),
+        _item("seguranca", "Autenticação (Windows Hello ou PIN)", _seguranca_ok),
+        _item("inicializacao", "Componentes Desktop", _inicializacao),
+    ]
+
+    def _opt_obsidian() -> str:
+        import obsidian
+        if obsidian.ativo():
+            return "Vault Obsidian configurado e acessível."
+        return "Não configurado (opcional)."
+
+    def _opt_spotify() -> str:
+        if getattr(config, "SPOTIFY_CLIENT_ID", "") or getattr(config, "SPOTIFY_ATIVADO", False):
+            return "Credenciais Spotify configuradas."
+        return "Não configurado (opcional)."
+
+    def _opt_telegram() -> str:
+        if getattr(config, "TELEGRAM_TOKEN", "") and getattr(config, "TELEGRAM_USER_ID", ""):
+            return "Token e usuário do Telegram configurados."
+        return "Não configurado (opcional)."
+
+    def _opt_mobile() -> str:
+        try:
+            import mobile_pairing
+            if mobile_pairing.tem_pareamento_ativo():
+                return "Ponte Mobile LAN/Tailscale pareada."
+        except Exception:
+            pass
+        return "Nenhum dispositivo mobile pareado (opcional)."
+
+    ia_item = _item("ia", "Provedor de IA", _configuracao)
+    audio_item = _item("audio", "Microfone e áudio (ou modo texto)", _audio)
+    opcionais = [
+        {**ia_item, "obrigatorio": False},
+        {**audio_item, "obrigatorio": False},
+        {**_item("obsidian", "Obsidian Vault", _opt_obsidian), "obrigatorio": False},
+        {**_item("spotify", "Spotify", _opt_spotify), "obrigatorio": False},
+        {**_item("telegram", "Telegram Bot", _opt_telegram), "obrigatorio": False},
+        {**_item("mobile", "Mobile LAN/Tailscale", _opt_mobile), "obrigatorio": False},
+    ]
+
+    return {
+        "obrigatorios": obrigatorios,
+        "opcionais": opcionais,
+        "ok_obrigatorios": all(i["ok"] for i in obrigatorios),
+        "modo_diagnostico": not ia_item["ok"],
+    }
+
+
 def main():
     for nome, ok, detalhe in diagnosticar():
         print(f"[{'OK' if ok else 'ATENÇÃO'}] {nome}: {detalhe}")

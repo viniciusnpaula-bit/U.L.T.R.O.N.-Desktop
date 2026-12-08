@@ -238,18 +238,50 @@ def _spawn(arguments: list[str], *, hidden: bool) -> int:
     return process.pid
 
 
-def _wait_for_api(timeout_seconds: float = 8.0) -> bool:
-    """Panel is ready when the loopback API answers; keeps the launch feeling instant."""
+def _runtime_state_candidates(root: Path | None = None) -> list[Path]:
+    target_root = root or ROOT
+    candidatos: list[Path] = []
+    env_data = os.environ.get("ULTRON_DATA_DIR", "").strip()
+    if env_data:
+        candidatos.append(Path(env_data) / "runtime_state.json")
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        candidatos.append(Path(local) / "ULTRON" / "runtime_state.json")
+    candidatos.append(target_root / "dados" / "runtime_state.json")
+    return candidatos
+
+
+def _read_runtime_endpoint(root: Path | None = None) -> tuple[str, int]:
+    for cand in _runtime_state_candidates(root):
+        if not cand.is_file():
+            continue
+        try:
+            dados = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+            host = str(dados.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+            port = int(dados.get("port") or 0)
+            if 1 <= port <= 65535 and host == "127.0.0.1":
+                return host, port
+        except (OSError, ValueError, TypeError):
+            continue
+    return "127.0.0.1", 3900
+
+
+def _wait_for_api(timeout_seconds: float = 8.0, *, root: Path | None = None) -> bool:
+    """Panel is ready when the loopback API answers; probes dynamic runtime_state port first."""
     import socket
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        with socket.socket() as probe:
-            probe.settimeout(0.4)
-            try:
-                probe.connect(("127.0.0.1", 3900))
-                return True
-            except OSError:
-                time.sleep(0.25)
+        host, port = _read_runtime_endpoint(root)
+        ports_to_try = [port] if port == 3900 else [port, 3900]
+        for p in ports_to_try:
+            with socket.socket() as probe:
+                probe.settimeout(0.4)
+                try:
+                    probe.connect((host, p))
+                    return True
+                except OSError:
+                    pass
+        time.sleep(0.25)
     return False
 
 
@@ -286,17 +318,36 @@ def _doctor(root: Path | None = None) -> int:
         el_ok = False
         el_desc = "Não encontrado"
 
+    has_credenciais = any(
+        p.is_file()
+        for p in (
+            target_root / ".env",
+            target_root / "config" / ".env",
+            target_root / "dados" / "cofre.dpapi",
+            Path(os.environ.get("APPDATA", "")) / "ULTRON" / ".env",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "ULTRON" / "cofre.dpapi",
+        )
+    )
+    has_db = any(
+        p.is_file()
+        for p in (
+            target_root / "dados" / "ultron.db",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "ULTRON" / "ultron.db",
+        )
+    )
     checks = [
-        ("Python seguro", py_exe is not None and py_exe.is_file(), rt_desc),
-        ("desktop.py", (target_root / "desktop.py").is_file(), "ponto de entrada"),
-        ("Electron", el_ok, el_desc),
-        (".env", (target_root / ".env").is_file() or (target_root / "config" / ".env").is_file() or (Path(os.environ.get("APPDATA", "")) / "ULTRON" / ".env").is_file(), "chaves de IA"),
-        ("Dados", (target_root / "dados" / "ultron.db").is_file() or (Path(os.environ.get("LOCALAPPDATA", "")) / "ULTRON" / "ultron.db").is_file(), "memória e histórico"),
+        ("Python seguro", py_exe is not None and py_exe.is_file(), rt_desc, True),
+        ("desktop.py", (target_root / "desktop.py").is_file(), "ponto de entrada", True),
+        ("Electron", el_ok, el_desc, True),
+        ("Credenciais", has_credenciais, "Cofre DPAPI / .env" if has_credenciais else "pendente onboarding gráfico", False),
+        ("Dados", has_db, "memória e histórico" if has_db else "será criado no primeiro uso", False),
     ]
     failures = 0
-    for title, passed, detail in checks:
-        print(f"  {'OK ' if passed else 'XX '} {title:<16} {detail}")
-        failures += 0 if passed else 1
+    for title, passed, detail, obrigatorio in checks:
+        tag = "OK " if passed else ("XX " if obrigatorio else "-- ")
+        print(f"  {tag} {title:<16} {detail}")
+        if not passed and obrigatorio:
+            failures += 1
     if py_exe and py_exe.is_file():
         try:
             probe = subprocess.run([str(py_exe), "-c", "import config, cerebro, seguranca"],

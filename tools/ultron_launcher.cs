@@ -266,6 +266,11 @@ namespace UltronLauncher
             }
             pathEntries.Add(Path.Combine(sysRoot, "System32"));
             pathEntries.Add(sysRoot);
+            string existingPath = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrEmpty(existingPath))
+            {
+                pathEntries.Add(existingPath);
+            }
             psi.EnvironmentVariables["PATH"] = string.Join(";", pathEntries.ToArray());
         }
 

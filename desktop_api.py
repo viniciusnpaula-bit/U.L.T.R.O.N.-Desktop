@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
+import sessao
+
 _RAIZ = Path(__file__).resolve().parent
 _PACOTE = _RAIZ / "electron" / "package.json"
 
@@ -23,8 +25,16 @@ def _obter_versao() -> str:
             return versao
     except (OSError, ValueError, AttributeError):
         pass
-    return "3.1.0"
+    return "3.5.0"
 
+
+
+def _redigir_erro(msg: str) -> str:
+    try:
+        import seguranca
+        return seguranca.redigir(str(msg or ""))
+    except Exception:
+        return str(msg or "")
 
 
 _PREFIX = "/api/v1/"
@@ -60,7 +70,43 @@ _GET_ROUTES = {
     _PREFIX + "bloco2",
     _PREFIX + "mobile/pairing",
     _PREFIX + "mobile/pairing/qr",
+    _PREFIX + "mobile/telemetry",
+    _PREFIX + "audio/mixer",
+    _PREFIX + "media/lyrics",
+    _PREFIX + "skills/graph",
+    _PREFIX + "onboarding",
+    _PREFIX + "diagnostics",
 }
+
+_PREAUTH_GET_ROUTES = frozenset({
+    _PREFIX + "health",
+    _PREFIX + "unlock",
+    _PREFIX + "status",
+    _PREFIX + "events",
+    _PREFIX + "stream",
+    _PREFIX + "microphones",
+    _PREFIX + "onboarding",
+    _PREFIX + "diagnostics",
+})
+_SETUP_ONLY_GET_ROUTES = frozenset({
+    _PREFIX + "cofre",
+})
+_PREAUTH_POST_ROUTES = frozenset({
+    _PREFIX + "unlock",
+    _PREFIX + "lock",
+    _PREFIX + "shutdown",
+    _PREFIX + "emergency-stop",
+    _PREFIX + "confirmations",
+})
+_SETUP_ONLY_POST_ROUTES = frozenset({
+    _PREFIX + "onboarding/provider",
+    _PREFIX + "onboarding/test-ai",
+    _PREFIX + "onboarding/pin",
+    _PREFIX + "onboarding/complete",
+    _PREFIX + "microphone/device",
+    _PREFIX + "microfone/testar",
+    _PREFIX + "voz/testar",
+})
 
 
 class _Server(ThreadingHTTPServer):
@@ -246,6 +292,9 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         "reason": "stream_init",
                     },
                 )
+                live_fn = getattr(runtime, "_coletar_live_activity", None)
+                if callable(live_fn):
+                    self._write_sse_frame("island:live_activity", live_fn())
 
                 is_stopping = getattr(runtime, "is_stopping", None)
                 stop_ev = getattr(runtime, "_stop", None)
@@ -277,6 +326,32 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
             finally:
                 unsubscribe_fn(q)
 
+        def _check_session_gate(self, path: str, *, method: str = "GET") -> bool:
+            if sessao.esta_desbloqueada():
+                return True
+            setup_aberta = False
+            fn_setup = getattr(runtime, "onboarding_open_for_setup", None)
+            if callable(fn_setup):
+                try:
+                    setup_aberta = bool(fn_setup())
+                except Exception:
+                    setup_aberta = False
+            if method == "GET":
+                if path in _PREAUTH_GET_ROUTES:
+                    return True
+                if path in _SETUP_ONLY_GET_ROUTES and setup_aberta:
+                    return True
+            else:
+                if path in _PREAUTH_POST_ROUTES:
+                    return True
+                if path in _SETUP_ONLY_POST_ROUTES and setup_aberta:
+                    return True
+            self._send(403, {
+                "error": "session_locked",
+                "message": "Sessão bloqueada. Desbloqueie com Windows Hello ou PIN para continuar.",
+            })
+            return False
+
         def do_GET(self):
             if not self._authorized():
                 return
@@ -287,6 +362,8 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
             path = parsed.path
             if path not in _GET_ROUTES:
                 self._send(404, {"error": "not_found"})
+                return
+            if not self._check_session_gate(path, method="GET"):
                 return
             if parsed.query:
                 if path != _PREFIX + "fatos":
@@ -379,8 +456,44 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         self._send(409, {"error": "no_reachable_ip", "message": str(erro)})
                 elif path == _PREFIX + "mobile/telemetry":
                     self._send(200, runtime.mobile_telemetry_info())
+                elif path == _PREFIX + "audio/mixer":
+                    fn = getattr(runtime, "audio_mixer_status", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "audio_mixer_unavailable"})
+                    else:
+                        self._send(200, fn())
+                elif path == _PREFIX + "media/lyrics":
+                    fn = getattr(runtime, "media_lyrics", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "media_lyrics_unavailable"})
+                    else:
+                        self._send(200, fn())
+                elif path == _PREFIX + "skills/graph":
+                    fn = getattr(runtime, "get_skills_graph", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "skills_graph_unavailable"})
+                    else:
+                        self._send(200, fn())
+                elif path == _PREFIX + "onboarding":
+                    fn = getattr(runtime, "onboarding_status", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "onboarding_unavailable"})
+                    else:
+                        self._send(200, fn())
+                elif path == _PREFIX + "diagnostics":
+                    fn = getattr(runtime, "diagnostics_report", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "diagnostics_unavailable"})
+                    else:
+                        self._send(200, fn())
                 else:
                     self._send(404, {"error": "not_found"})
+            except PermissionError as exc:
+                payload = {"error": "action_denied", "message": _redigir_erro(str(exc))}
+                motivo = getattr(exc, "motivo", None)
+                if motivo:
+                    payload["reason"] = str(motivo)
+                self._send(403, payload)
             except Exception:
                 self._send(500, {"error": "internal_error"})
 
@@ -390,6 +503,8 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
             path = self._path()
             if path is None:
                 self._send(400, {"error": "query_not_supported"})
+                return
+            if not self._check_session_gate(path, method="POST"):
                 return
             body = self._read_json()
             if body is None:
@@ -447,7 +562,7 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                     except LookupError:
                         self._send(409, {"error": "microphone_device_unavailable"})
                 elif path == _PREFIX + "confirmations":
-                    allowed = {"request_id", "approved", "pin"}
+                    allowed = {"request_id", "approved", "pin", "operation_digest"}
                     if not {"request_id", "approved"}.issubset(body) or set(body) - allowed:
                         self._send(400, {"error": "invalid_confirmation_payload"})
                         return
@@ -455,10 +570,22 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         self._send(400, {"error": "invalid_confirmation_payload"})
                         return
                     pin = body.get("pin")
-                    if pin is not None and not isinstance(pin, str):
+                    if pin is not None and (not isinstance(pin, str) or len(pin) > 64):
                         self._send(400, {"error": "invalid_confirmation_payload"})
                         return
-                    accepted = runtime.answer_confirmation(body["request_id"], body["approved"], pin)
+                    op_digest = body.get("operation_digest")
+                    if op_digest is not None and not isinstance(op_digest, str):
+                        self._send(400, {"error": "invalid_confirmation_payload"})
+                        return
+                    try:
+                        accepted = runtime.answer_confirmation(
+                            body["request_id"],
+                            body["approved"],
+                            pin,
+                            operation_digest=op_digest,
+                        )
+                    except TypeError:
+                        accepted = runtime.answer_confirmation(body["request_id"], body["approved"], pin)
                     if not accepted:
                         self._send(404, {"error": "confirmation_not_pending"})
                         return
@@ -522,7 +649,9 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         return
                     try:
                         self._send(200, runtime.tarefa_aprovar(body["id"], body["aprovada"]))
-                    except PermissionError:
+                    except PermissionError as exc:
+                        if getattr(exc, "motivo", None):
+                            raise
                         self._send(403, {"error": "session_locked"})
                     except LookupError:
                         self._send(404, {"error": "task_not_found"})
@@ -739,6 +868,15 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         self._send(400, {"error": "invalid_mobile_pairing_payload"})
                         return
                     self._send(200, runtime.mobile_pairing_revoke(device_id=device_id))
+                elif path == _PREFIX + "mobile/firewall":
+                    if body:
+                        self._send(400, {"error": "empty_payload_required"})
+                        return
+                    fn = getattr(runtime, "mobile_firewall_configurar", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "mobile_firewall_unavailable"})
+                    else:
+                        self._send(200, fn())
                 elif path == _PREFIX + "mobile/telemetry/subscribe":
                     allowed = {"action", "device_id", "intervalMs", "reason"}
                     if set(body) - allowed or body.get("action") not in {"subscribe", "unsubscribe"}:
@@ -782,16 +920,127 @@ def create_server(runtime, token: str, host: str = "127.0.0.1", port: int = PREF
                         self._send(200, res)
                     else:
                         self._send(200, {"visible": body["visible"], "fallback": True})
+                elif path == _PREFIX + "audio/mixer":
+                    allowed = {"target", "volume", "muted"}
+                    if set(body) - allowed or not isinstance(body.get("target"), str) or not body["target"].strip() or len(body["target"]) > 120:
+                        self._send(400, {"error": "invalid_mixer_payload"})
+                        return
+                    if "volume" in body and body["volume"] is not None and (type(body["volume"]) is not int or not 0 <= body["volume"] <= 100):
+                        self._send(400, {"error": "invalid_mixer_payload"})
+                        return
+                    if "muted" in body and body["muted"] is not None and type(body["muted"]) is not bool:
+                        self._send(400, {"error": "invalid_mixer_payload"})
+                        return
+                    if body.get("volume") is None and body.get("muted") is None:
+                        self._send(400, {"error": "invalid_mixer_payload"})
+                        return
+                    fn = getattr(runtime, "audio_mixer_set", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "audio_mixer_unavailable"})
+                    else:
+                        self._send(200, fn(body))
+                elif path == _PREFIX + "media/control":
+                    if set(body) != {"action"} or body.get("action") not in {"play_pause", "next", "previous"}:
+                        self._send(400, {"error": "invalid_media_control_payload"})
+                        return
+                    fn = getattr(runtime, "media_control", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "media_control_unavailable"})
+                    else:
+                        self._send(200, fn(body["action"]))
+                elif path == _PREFIX + "system/keep-awake":
+                    if set(body) != {"enabled"} or type(body.get("enabled")) is not bool:
+                        self._send(400, {"error": "invalid_keep_awake_payload"})
+                        return
+                    fn = getattr(runtime, "set_keep_awake", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "keep_awake_unavailable"})
+                    else:
+                        self._send(200, fn(body["enabled"]))
+                elif path == _PREFIX + "island/shelf":
+                    if set(body) != {"action", "paths"} or body.get("action") not in {"analyze", "obsidian", "mobile"}:
+                        self._send(400, {"error": "invalid_shelf_payload"})
+                        return
+                    paths = body.get("paths")
+                    if not isinstance(paths, list) or not paths or len(paths) > 5 or not all(isinstance(p, str) and p.strip() for p in paths):
+                        self._send(400, {"error": "invalid_shelf_paths"})
+                        return
+                    fn = getattr(runtime, "processar_shelf_drop", None)
+                    if not callable(fn):
+                        self._send(501, {"error": "shelf_unavailable"})
+                    else:
+                        self._send(200, fn(body["action"], paths))
+                elif path == _PREFIX + "onboarding/provider":
+                    allowed = {"provider", "api_key", "make_primary"}
+                    if set(body) - allowed or not isinstance(body.get("provider"), str):
+                        self._send(400, {"error": "invalid_onboarding_provider_payload"})
+                        return
+                    if "api_key" in body and not isinstance(body["api_key"], str):
+                        self._send(400, {"error": "invalid_onboarding_provider_payload"})
+                        return
+                    if "make_primary" in body and type(body["make_primary"]) is not bool:
+                        self._send(400, {"error": "invalid_onboarding_provider_payload"})
+                        return
+                    self._send(200, runtime.onboarding_set_provider(
+                        body["provider"],
+                        body.get("api_key", ""),
+                        make_primary=body.get("make_primary", True),
+                    ))
+                elif path == _PREFIX + "onboarding/test-ai":
+                    if set(body) - {"provider"} or ("provider" in body and body["provider"] is not None and not isinstance(body["provider"], str)):
+                        self._send(400, {"error": "invalid_onboarding_test_payload"})
+                        return
+                    self._send(200, runtime.onboarding_test_ai(body.get("provider")))
+                elif path == _PREFIX + "onboarding/pin":
+                    allowed = {"pin", "current_pin"}
+                    if set(body) - allowed or not isinstance(body.get("pin"), str):
+                        self._send(400, {"error": "invalid_onboarding_pin_payload"})
+                        return
+                    if "current_pin" in body and body["current_pin"] is not None and not isinstance(body["current_pin"], str):
+                        self._send(400, {"error": "invalid_onboarding_pin_payload"})
+                        return
+                    self._send(200, runtime.onboarding_set_pin(body["pin"], current_pin=body.get("current_pin")))
+                elif path == _PREFIX + "onboarding/complete":
+                    allowed = {"diagnostic_mode", "skipped_steps"}
+                    if set(body) - allowed:
+                        self._send(400, {"error": "invalid_onboarding_complete_payload"})
+                        return
+                    if "diagnostic_mode" in body and type(body["diagnostic_mode"]) is not bool:
+                        self._send(400, {"error": "invalid_onboarding_complete_payload"})
+                        return
+                    if "skipped_steps" in body and not isinstance(body["skipped_steps"], list):
+                        self._send(400, {"error": "invalid_onboarding_complete_payload"})
+                        return
+                    self._send(200, runtime.onboarding_complete(
+                        diagnostic_mode=body.get("diagnostic_mode", False),
+                        skipped_steps=body.get("skipped_steps"),
+                    ))
+                elif path == _PREFIX + "onboarding/reopen":
+                    if body:
+                        self._send(400, {"error": "empty_payload_required"})
+                        return
+                    self._send(200, runtime.onboarding_reopen())
                 elif path == _PREFIX + "shutdown":
                     if body:
                         self._send(400, {"error": "empty_payload_required"})
                         return
+                    try:
+                        import seguranca
+                        seguranca.log_seg("desktop", "shutdown", "-", "ALLOW", "user_requested")
+                    except Exception:
+                        pass
                     runtime.request_shutdown()
                     self._send(202, {"shutdown_requested": True})
                 else:
                     self._send(404, {"error": "not_found"})
-            except ValueError:
-                self._send(400, {"error": "invalid_request"})
+            except PermissionError as exc:
+                payload = {"error": "action_denied", "message": _redigir_erro(str(exc))}
+                motivo = getattr(exc, "motivo", None)
+                if motivo:
+                    payload["reason"] = str(motivo)
+                self._send(403, payload)
+            except ValueError as exc:
+                self._send(400, {"error": "invalid_request", "message": _redigir_erro(str(exc))})
             except RuntimeError:
                 self._send(409, {"error": "operation_unavailable"})
             except Exception:

@@ -5,6 +5,7 @@ const { app, BrowserWindow, ipcMain, Menu, powerMonitor, protocol, screen, sessi
 const { createApiClient } = require('./api');
 const { validarUrlExterna } = require('./links');
 const { criarRespostaPalco, abrirPdfPalco } = require('./palco-protocol');
+const { isSender, registerGuardedHandlers, createCrashRecovery } = require('./ipc-guard');
 
 for (const sw of [
   'disable-background-networking',
@@ -48,8 +49,8 @@ const ISLAND_STYLES = Object.freeze(['island', 'orb']);
 const ISLAND_COMPACT_TOP = Object.freeze({ width: 256, height: 40 });
 const ISLAND_COMPACT_SIDE = Object.freeze({ width: 46, height: 144 });
 const ISLAND_EXPANDED = Object.freeze({ width: 460, height: 256 });
-const ISLAND_SURFACE_TOP = Object.freeze({ width: 480, height: 320 });
-const ISLAND_SURFACE_SIDE = Object.freeze({ width: 480, height: 320 });
+const ISLAND_SURFACE_TOP = Object.freeze({ width: 520, height: 460 });
+const ISLAND_SURFACE_SIDE = Object.freeze({ width: 520, height: 460 });
 const HIT_RECT_MARGIN_PX = 6;
 const ORB_COMPACT = Object.freeze({ width: 116, height: 116 });
 const ORB_EXPANDED = Object.freeze({ width: 492, height: 320 });
@@ -73,6 +74,7 @@ let orbTeleportOutSeq = 0;
 let orbTeleportPhase = 'idle';
 let islandHiddenByFullscreen = false;
 let miniMouseIgnored = true;
+let miniDragActive = false;
 let islandHitRects = [];
 let miniCursorGuardTimer = null;
 let sseStream = null;
@@ -82,9 +84,33 @@ let zoomsEnabled = false;
 let lockPendente = false;
 let telemetrySubscribed = false;
 
-function isSender(event, window) {
-  return Boolean(window && !window.isDestroyed() && event.sender === window.webContents &&
-    (!event.senderFrame || event.senderFrame === window.webContents.mainFrame));
+let crashRecovery = null;
+
+function getCrashRecovery() {
+  if (crashRecovery) return crashRecovery;
+  let logDir = '';
+  try {
+    logDir = ULTRON_DATA_DIR
+      ? path.join(ULTRON_DATA_DIR, 'logs')
+      : path.join(app.getPath('userData'), 'logs');
+  } catch {
+    logDir = path.join(ULTRON_ROOT, 'logs');
+  }
+  crashRecovery = createCrashRecovery({
+    logDir,
+    onLockSession: () => bloquearSessao(),
+    onReload: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.loadFile(path.join(__dirname, 'site', 'index.html'));
+      }
+    },
+    onFatalState: details => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('app:renderer-fatal', details || {});
+      }
+    },
+  });
+  return crashRecovery;
 }
 
 function registerApiHandlers() {
@@ -93,10 +119,40 @@ function registerApiHandlers() {
     'api:conversation': () => api.conversation(),
     'api:conversation-clear': () => api.clearConversation(),
     'api:command': (_event, text) => api.command(text), 'api:microphone': (_event, paused) => api.microphone(paused),
-      'api:confirmation': (_event, requestId, approved, pin) => api.confirmation(requestId, approved, pin),
+    'api:confirmation': (_event, requestId, approved, pin, operationDigest) =>
+      api.confirmation(requestId, approved, pin, operationDigest),
     'api:emergency-stop': () => api.emergencyStop(), 'api:shutdown': () => api.shutdown(),
   };
-  for (const [channel, handler] of Object.entries(methods)) ipcMain.handle(channel, handler);
+  registerGuardedHandlers(ipcMain, () => mainWindow, methods);
+
+  ipcMain.handle('onboarding:status', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.onboardingStatus();
+  });
+  ipcMain.handle('onboarding:set-provider', (event, provider, apiKey, makePrimary) => {
+    if (!isSender(event, mainWindow) || typeof provider !== 'string') return null;
+    return api.onboardingSetProvider(provider, typeof apiKey === 'string' ? apiKey : '', makePrimary !== false);
+  });
+  ipcMain.handle('onboarding:test-ai', (event, provider) => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.onboardingTestAi(typeof provider === 'string' ? provider : undefined);
+  });
+  ipcMain.handle('onboarding:set-pin', (event, pin, currentPin) => {
+    if (!isSender(event, mainWindow) || typeof pin !== 'string') return null;
+    return api.onboardingSetPin(pin, typeof currentPin === 'string' ? currentPin : undefined);
+  });
+  ipcMain.handle('onboarding:complete', (event, diagnosticMode, skippedSteps) => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.onboardingComplete(diagnosticMode === true, Array.isArray(skippedSteps) ? skippedSteps : []);
+  });
+  ipcMain.handle('onboarding:reopen', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.onboardingReopen();
+  });
+  ipcMain.handle('api:diagnostics', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.diagnosticsReport();
+  });
 
   ipcMain.handle('unlock:info', event => isSender(event, mainWindow) ? api.unlockInfo() : null);
   ipcMain.handle('unlock:hello', event => isSender(event, mainWindow) ? api.unlockHello() : null);
@@ -376,6 +432,10 @@ function registerApiHandlers() {
     if (deviceId !== undefined && deviceId !== null && typeof deviceId !== 'string') return null;
     return api.mobilePairingRevoke(deviceId || null);
   });
+  ipcMain.handle('mobile:firewall-configure', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.configureMobileFirewall();
+  });
   ipcMain.handle('mobile:telemetry-subscribe', async (event, action, opts = {}) => {
     if (!isSender(event, mainWindow)) return null;
     const act = action === 'unsubscribe' ? 'unsubscribe' : 'subscribe';
@@ -564,7 +624,25 @@ function registerApiHandlers() {
   });
   ipcMain.on('hud:mouse-passthrough', (event, ignore) => {
     if (!isSender(event, miniWindow)) return;
+    if (miniDragActive && ignore !== false && !islandHiddenByFullscreen && !lastHudSnapshot?.fullscreen) return;
     setMiniMousePassthrough(ignore !== false);
+  });
+  ipcMain.on('hud:drag-state', (event, active) => {
+    if (!isSender(event, miniWindow)) return;
+    miniDragActive = active === true && !islandHiddenByFullscreen && !lastHudSnapshot?.fullscreen;
+    setMiniMousePassthrough(!miniDragActive);
+  });
+  ipcMain.handle('system:keep-awake', (event, enabled) => {
+    if (!isSender(event, mainWindow) && !isSender(event, miniWindow)) return null;
+    return api.setKeepAwake(enabled === true);
+  });
+  ipcMain.handle('hud:shelf-drop', (event, payload) => {
+    if (!isSender(event, mainWindow) && !isSender(event, miniWindow)) return null;
+    miniDragActive = false;
+    setMiniMousePassthrough(false);
+    const action = payload && typeof payload === 'object' ? payload.action : '';
+    const paths = payload && typeof payload === 'object' ? payload.paths : [];
+    return api.shelfDrop(action, paths);
   });
   ipcMain.handle('island:visibility', (event, payload) => {
     const fromMain = isSender(event, mainWindow);
@@ -574,6 +652,26 @@ function registerApiHandlers() {
       mainWindowVisibleState = payload.main_visible;
     }
     return syncIslandVisibility();
+  });
+  ipcMain.handle('audio:mixer', event => {
+    if (!isSender(event, mainWindow) && !isSender(event, miniWindow)) return null;
+    return api.audioMixer();
+  });
+  ipcMain.handle('audio:mixer-set', (event, payload) => {
+    if (!isSender(event, mainWindow) && !isSender(event, miniWindow)) return null;
+    return api.setAudioMixer(payload);
+  });
+  ipcMain.handle('media:control', (event, action) => {
+    if (!isSender(event, mainWindow) && !isSender(event, miniWindow)) return null;
+    return api.mediaControl(action);
+  });
+  ipcMain.handle('media:lyrics', event => {
+    if (!isSender(event, mainWindow) && !isSender(event, miniWindow)) return null;
+    return api.mediaLyrics();
+  });
+  ipcMain.handle('api:skills-graph', event => {
+    if (!isSender(event, mainWindow)) return null;
+    return api.skillsGraph();
   });
 }
 
@@ -883,7 +981,8 @@ function setMiniMousePassthrough(ignore) {
     return true;
   }
   const forceIgnore = Boolean(islandHiddenByFullscreen || lastHudSnapshot?.fullscreen);
-  const nextIgnore = forceIgnore ? true : Boolean(ignore);
+  if (forceIgnore) miniDragActive = false;
+  const nextIgnore = forceIgnore ? true : (miniDragActive ? false : Boolean(ignore));
   if (nextIgnore !== miniMouseIgnored) {
     miniMouseIgnored = nextIgnore;
     try {
@@ -899,9 +998,11 @@ function setMiniMousePassthrough(ignore) {
   } else if (!miniCursorGuardTimer) {
     miniCursorGuardTimer = setInterval(() => {
       if (!miniWindow || miniWindow.isDestroyed() || islandHiddenByFullscreen || lastHudSnapshot?.fullscreen) {
+        miniDragActive = false;
         setMiniMousePassthrough(true);
         return;
       }
+      if (miniDragActive) return;
       if (!islandHitRects.length) return;
       try {
         const pt = screen.getCursorScreenPoint();
@@ -1022,11 +1123,14 @@ function createMiniWindow() {
   miniMouseIgnored = true;
   secureLocalWindow(miniWindow, file);
   miniWindow.on('minimize', () => {
+    miniDragActive = false;
     setMiniMousePassthrough(true);
     if (!lastHudSnapshot?.fullscreen) setTimeout(() => garantirOrbeVisivel(true), 60);
   });
+  miniWindow.on('blur', () => { miniDragActive = false; });
   miniWindow.on('blur', () => setMiniMousePassthrough(true));
   miniWindow.on('hide', () => {
+    miniDragActive = false;
     setMiniMousePassthrough(true);
     syncIslandVisibility();
   });
@@ -1035,6 +1139,7 @@ function createMiniWindow() {
     stopOrbTeleportTimer();
     stopMiniCursorGuard();
     islandHitRects = [];
+    miniDragActive = false;
     miniMouseIgnored = true;
     if (orbRestoreTimer) { clearTimeout(orbRestoreTimer); orbRestoreTimer = null; }
     miniWindow = null;
@@ -1134,8 +1239,18 @@ function createWindow() {
     mainWindow = null;
     syncIslandVisibility();
   });
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    getCrashRecovery().handleRendererGone(details);
+  });
   mainWindow.loadFile(indexFile);
 }
+
+process.on('uncaughtException', err => {
+  try { getCrashRecovery().writeCrashLog('uncaughtException', err); } catch {}
+});
+process.on('unhandledRejection', reason => {
+  try { getCrashRecovery().writeCrashLog('unhandledRejection', reason); } catch {}
+});
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
@@ -1152,6 +1267,9 @@ if (!gotSingleInstanceLock) {
 
   app.whenReady().then(() => {
     app.setAppUserModelId('com.ultron.desktop');
+    app.on('child-process-gone', (_event, details) => {
+      try { getCrashRecovery().writeCrashLog('child-process-gone', details); } catch {}
+    });
     protocol.handle('ultron-palco', async request => {
       try {
         return await responderPalco(request);

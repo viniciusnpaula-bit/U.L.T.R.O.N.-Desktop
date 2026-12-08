@@ -176,14 +176,14 @@ def strip_build_artifacts(runtime_dir: Path) -> int:
     scripts_dir = runtime_dir / "Scripts"
     removed_bytes = 0
 
-    to_remove = [
-        "pip", "pip-26.3.dist-info",
-        "setuptools", "setuptools-84.2.1.dist-info",
-        "wheel", "wheel-0.48.0.dist-info",
-    ]
+    alvos: list[Path] = []
+    for base_name in ("pip", "setuptools", "wheel", "_distutils_hack", "pkg_resources"):
+        alvos.append(site_pkgs / base_name)
+        alvos.extend(site_pkgs.glob(f"{base_name}-*.dist-info"))
+        alvos.extend(site_pkgs.glob(f"{base_name}_*.pth"))
+    alvos.extend(site_pkgs.glob("distutils-precedence.pth"))
 
-    for item in to_remove:
-        target = site_pkgs / item
+    for target in alvos:
         if target.exists():
             if target.is_dir():
                 sz = sum(f.stat().st_size for f in target.rglob("*") if f.is_file())
@@ -199,6 +199,52 @@ def strip_build_artifacts(runtime_dir: Path) -> int:
         removed_bytes += sz
 
     log(f"Ferramentas de build removidas com sucesso: {round(removed_bytes / (1024 * 1024), 2)} MB liberados.")
+    return removed_bytes
+
+
+def prune_runtime_bloat(runtime_dir: Path) -> int:
+    """Remove caches comtypes/gen, __pycache__, pacotes legados e pastas de teste/doc dentro de site-packages."""
+    site_pkgs = runtime_dir / "Lib" / "site-packages"
+    removed_bytes = 0
+    if not site_pkgs.is_dir():
+        return 0
+
+    def _drop_path(p: Path) -> None:
+        nonlocal removed_bytes
+        if not p.exists():
+            return
+        if p.is_dir():
+            removed_bytes += sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            removed_bytes += p.stat().st_size
+            p.unlink(missing_ok=True)
+
+    # 1. Caches dinâmicos e pacotes estranhos não utilizados em produção
+    _drop_path(site_pkgs / "comtypes" / "gen")
+    _drop_path(site_pkgs / "pocketsphinx")
+    for p in site_pkgs.glob("pocketsphinx-*.dist-info"):
+        _drop_path(p)
+    _drop_path(site_pkgs / "playwright" / "driver" / "package" / ".local-browsers")
+    _drop_path(site_pkgs / "speech_recognition" / "pocketsphinx-data")
+    for flac_bin in (site_pkgs / "speech_recognition").glob("flac-linux-*"):
+        _drop_path(flac_bin)
+    _drop_path(site_pkgs / "speech_recognition" / "flac-mac")
+
+    # 2. Subpastas de testes, documentação e exemplos em site-packages
+    for pkg_dir in list(site_pkgs.iterdir()):
+        if not pkg_dir.is_dir():
+            continue
+        for sub_name in ("tests", "test", "testing", "docs", "doc", "examples"):
+            cand = pkg_dir / sub_name
+            if cand.is_dir():
+                _drop_path(cand)
+
+    # 3. Bytecode caches (.pyc / __pycache__)
+    for cache_dir in list(runtime_dir.rglob("__pycache__")):
+        _drop_path(cache_dir)
+
+    log(f"Poda de runtime concluida: {round(removed_bytes / (1024 * 1024), 2)} MB economizados.")
     return removed_bytes
 
 
@@ -222,10 +268,14 @@ modules_to_test = [
     "sqlite3", "ssl", "ctypes", "asyncio", "hashlib",
     # Dependencias Criticas de requirements.txt
     "numpy",
+    "scipy",
     "cv2",
     "pygame",
     "sounddevice",
     "speech_recognition",
+    "sherpa_onnx",
+    "vosk",
+    "pyaudiowpatch",
     "cryptography",
     "winrt.windows.security.credentials.ui",
     "psutil",
@@ -238,6 +288,12 @@ modules_to_test = [
     "telegram",
     "requests",
     "dotenv",
+    "comtypes",
+    "websockets",
+    "pypdf",
+    "pillow_heif",
+    "pytesseract",
+    "playwright",
     # Modulos do Nucleo U.L.T.R.O.N.
     "config",
     "seguranca",
@@ -267,7 +323,10 @@ results["aes_gcm_functional"] = pt == b"dados_teste"
 print(json.dumps(results))
 """
     cmd = [str(python_exe), "-c", test_script]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    iso_env = {k: v for k, v in os.environ.items() if k.upper() not in {"PYTHONPATH", "PYTHONHOME"}}
+    iso_env["PYTHONNOUSERSITE"] = "1"
+    iso_env["OPENBLAS_NUM_THREADS"] = "1"
+    res = subprocess.run(cmd, env=iso_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     stdout_txt = res.stdout.decode("latin-1", errors="replace").strip()
     stderr_txt = res.stderr.decode("latin-1", errors="replace").strip()
 
@@ -303,7 +362,9 @@ except Exception as e:
     import json
     print(json.dumps({"error": str(e)}))
 """
-    res = subprocess.run([str(python_exe), "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    iso_env = {k: v for k, v in os.environ.items() if k.upper() not in {"PYTHONPATH", "PYTHONHOME"}}
+    iso_env["PYTHONNOUSERSITE"] = "1"
+    res = subprocess.run([str(python_exe), "-c", script], env=iso_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     txt = res.stdout.decode("latin-1", errors="replace").strip()
     json_start = txt.find("{")
     if json_start != -1:
@@ -403,8 +464,8 @@ def build_runtime(
     python_version: str = DEFAULT_PYTHON_VERSION,
     lockfile: Path | None = None,
     use_requirements: bool = False,
-    strip_build_tools: bool = False,
-    remove_zip: bool = False,
+    strip_build_tools: bool = True,
+    remove_zip: bool = True,
 ) -> Path:
     target_dir = (output_dir or DEFAULT_OUTPUT_DIR).resolve()
     start_time = time.time()
@@ -519,9 +580,10 @@ def build_runtime(
     # 10. Validacao exaustiva de imports e seguranca
     verification_data = verify_runtime_environment(staging_python, ROOT_DIR)
 
-    # 11. Otimizacao opcional de ferramentas de build
+    # 11. Otimizacao de ferramentas de build e poda de bloat antes de fechar manifesto
     if strip_build_tools:
         strip_build_artifacts(STAGING_DIR)
+    prune_runtime_bloat(STAGING_DIR)
 
     # 12. Coletar manifesto de pacotes e gerar RUNTIME_INFO.json
     installed_packages = get_installed_packages(staging_python)
@@ -536,6 +598,7 @@ def build_runtime(
         "build_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "build_duration_seconds": round(time.time() - start_time, 2),
         "source_lockfile": str(target_install_file.name) if not use_requirements else None,
+        "lockfile_sha256": sha256_file(target_install_file) if not use_requirements else None,
         "embed_distribution": {
             "url": embed_url,
             "sha256": embed_sha256,
@@ -547,6 +610,7 @@ def build_runtime(
         "size_bytes": runtime_size_bytes,
         "size_mb": runtime_size_mb,
         "stripped_build_tools": strip_build_tools,
+        "removed_stdlib_zip": remove_zip,
         "removed_python312_zip": remove_zip,
         "verified_modules_count": len(verification_data["modules"]),
         "installed_packages_count": len(installed_packages),
@@ -611,8 +675,11 @@ def main() -> int:
     parser.add_argument("--python-version", default=DEFAULT_PYTHON_VERSION, choices=list(OFFICIAL_EMBED_RELEASES.keys()), help="Versao do Python Embed a ser utilizada.")
     parser.add_argument("--lockfile", type=Path, default=None, help="Caminho para arquivo lock customizado.")
     parser.add_argument("--use-requirements", action="store_true", help="Permite instalar de requirements.txt sem lockfile estrito.")
-    parser.add_argument("--strip-build-tools", action="store_true", help="Remove pip, setuptools e wheel do runtime final.")
-    parser.add_argument("--remove-zip", action="store_true", help="Remove python312.zip apos extracao para Lib/.")
+    parser.add_argument("--strip-build-tools", dest="strip_build_tools", action="store_true", help="Remove pip, setuptools e wheel do runtime final (padrao).")
+    parser.add_argument("--no-strip-build-tools", dest="strip_build_tools", action="store_false", help="Mantem ferramentas de build no runtime.")
+    parser.add_argument("--remove-zip", dest="remove_zip", action="store_true", help="Remove python314.zip apos extracao para Lib/ (padrao).")
+    parser.add_argument("--keep-zip", dest="remove_zip", action="store_false", help="Mantem python314.zip alem de Lib/.")
+    parser.set_defaults(strip_build_tools=True, remove_zip=True)
     args = parser.parse_args()
 
     if args.check:

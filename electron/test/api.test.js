@@ -263,3 +263,70 @@ test('telemetrySubscribe envia subscribe/unsubscribe 1Hz e rejeita ação invál
     },
   ]);
 });
+
+test('configureMobileFirewall, confirmation com operation_digest e 403 action_denied com reason seguro', async () => {
+  const calls = [];
+  const api = createApiClient({
+    baseUrl: 'http://127.0.0.1:43873', token: TOKEN,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, body: init.body || null });
+      return Response.json({ ok: true, accepted: true });
+    },
+  });
+
+  await api.configureMobileFirewall();
+  await api.confirmation('req-1', true, '246810', 'digest-abc');
+  assert.throws(() => api.confirmation('req-1', true, '9'.repeat(65), 'digest-abc'), /Resposta de confirmação inválida/);
+
+  assert.deepEqual(calls, [
+    { url: 'http://127.0.0.1:43873/api/v1/mobile/firewall', method: 'POST', body: '{}' },
+    { url: 'http://127.0.0.1:43873/api/v1/confirmations', method: 'POST', body: '{"request_id":"req-1","approved":true,"pin":"246810","operation_digest":"digest-abc"}' },
+  ]);
+
+  const denySafe = createApiClient({
+    baseUrl: 'http://127.0.0.1:43873', token: TOKEN,
+    fetchImpl: async () => new Response(JSON.stringify({ error: 'action_denied', reason: 'user_cancelled' }), { status: 403 }),
+  });
+  await assert.rejects(denySafe.configureMobileFirewall(), error =>
+    error.message === 'A API local recusou a solicitação (403). Ação cancelada pelo usuário.');
+
+  const denyUnknown = createApiClient({
+    baseUrl: 'http://127.0.0.1:43873', token: TOKEN,
+    fetchImpl: async () => new Response(JSON.stringify({ error: 'action_denied', reason: `token=${TOKEN}`, message: TOKEN }), { status: 403 }),
+  });
+  await assert.rejects(denyUnknown.configureMobileFirewall(), error =>
+    error.message === 'A API local recusou a solicitação (403).' && !error.message.includes(TOKEN));
+});
+
+test('rotas MÉDIO confirmáveis usam timeout estendido de 35s', async () => {
+  const scheduledDelays = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    scheduledDelays.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = id => origClearTimeout(id);
+
+  try {
+    const api = createApiClient({
+      baseUrl: 'http://127.0.0.1:43873',
+      token: TOKEN,
+      fetchImpl: async () => Response.json({ ok: true }),
+    });
+
+    await api.fatoCorrigir(1, 'texto corrigido');
+    await api.fatoApagar(1);
+    await api.skillsDescartar('skill-ok');
+    await api.clearConversation();
+    await api.selectMicrophone(null);
+    await api.bloco1Salvar({ enabled: false });
+    await api.bloco2Salvar({ enabled: false });
+    await api.setKeepAwake(false);
+
+    assert.deepEqual(scheduledDelays, Array(8).fill(35000));
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});

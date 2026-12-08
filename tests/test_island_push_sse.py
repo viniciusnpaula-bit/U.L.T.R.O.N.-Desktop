@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import desktop_api
 import desktop_runtime
+import sessao
 from desktop_api import create_server
 from desktop_runtime import DesktopRuntime, IslandEventBus
 
@@ -47,6 +48,7 @@ def _read_sse_until(resp, predicate, *, timeout: float = 2.0) -> str:
 
 class IslandPushSseTests(unittest.TestCase):
     def setUp(self):
+        sessao.desbloquear("pin")
         self.token = secrets.token_urlsafe(32)
         self.runtime = DesktopRuntime(start_voice=False)
         self.server, self.base_url = create_server(self.runtime, self.token, port=0)
@@ -61,6 +63,7 @@ class IslandPushSseTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+        sessao.bloquear()
 
     def test_stream_requires_valid_token_and_local_host(self):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)

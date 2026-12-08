@@ -19,14 +19,14 @@ class GatingSessaoTests(unittest.TestCase):
     def tearDown(self):
         sessao.bloquear()
 
-    def test_alto_local_reversivel_so_libera_desbloqueado(self):
+    def test_alto_local_exige_confirmacao_mesmo_desbloqueado(self):
         for origem in sorted(seguranca.ORIGENS_LOCAIS):
             self.assertEqual(seguranca.autorizar(cls(seguranca.ALTO), "pressionar_tecla", origem),
                              (seguranca.CONFIRM, "high_risk_action"), origem)
         sessao.desbloquear("pin")
         for origem in sorted(seguranca.ORIGENS_LOCAIS):
             self.assertEqual(seguranca.autorizar(cls(seguranca.ALTO), "pressionar_tecla", origem),
-                             (seguranca.ALLOW, "unlocked_session_high_risk"), origem)
+                             (seguranca.CONFIRM, "high_risk_action"), origem)
 
     def test_alto_de_fora_continua_confirmando_desbloqueado(self):
         sessao.desbloquear("pin")

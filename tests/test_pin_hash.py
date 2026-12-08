@@ -37,8 +37,15 @@ class PinHashTests(unittest.TestCase):
         self.assertTrue(seguranca.pin_valido("4321"))
         self.assertFalse(seguranca.pin_valido("1111"))
 
-    def test_fallback_texto_continua_funcionando(self):
+    def test_pin_texto_plano_rejeitado_no_runtime_e_migravel(self):
         config.PIN = "4321"
+        self.assertFalse(seguranca.pin_configurado())
+        self.assertFalse(seguranca.pin_valido("4321"))
+        self.assertFalse(seguranca.pin_valido("0000"))
+
+        # PBKDF2-SHA256 com iterações >= 260000 é obrigatório
+        config.PIN_HASH = seguranca.gerar_pin_hash("4321")
+        self.assertTrue(seguranca.pin_configurado())
         self.assertTrue(seguranca.pin_valido("4321"))
         self.assertFalse(seguranca.pin_valido("0000"))
 

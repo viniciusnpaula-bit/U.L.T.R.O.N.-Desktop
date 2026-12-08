@@ -454,8 +454,9 @@ class VozFunctionCallingTests(unittest.TestCase):
                 return {"desbloqueada": True, "metodo": "pin"}
             return {"desbloqueada": False, "metodo": None}
 
-        with patch.object(config, "PIN_HASH", ""), \
-             patch.object(config, "PIN", "1234"), \
+        pin_hash = seguranca.gerar_pin_hash("1234")
+        with patch.object(config, "PIN_HASH", pin_hash), \
+             patch.object(config, "PIN", ""), \
              patch.object(sessao, "estado", side_effect=estado_misto), \
              patch.object(teclado, "disponivel", return_value=False), \
              patch.object(seguranca, "pedir_confirmacao", wraps=seguranca.pedir_confirmacao) as spy_conf, \
@@ -486,8 +487,12 @@ class VozFunctionCallingTests(unittest.TestCase):
                 return {"desbloqueada": True, "metodo": "pin"}
             return {"desbloqueada": False, "metodo": None}
 
-        with patch.object(config, "PIN_HASH", ""), \
-             patch.object(config, "PIN", "1234"), \
+        import tempfile
+        pin_hash = seguranca.gerar_pin_hash("1234")
+        with tempfile.TemporaryDirectory() as tmp_sess, \
+             patch.object(config, "ARQUIVO_SESSAO", Path(tmp_sess) / "sessao.json"), \
+             patch.object(config, "PIN_HASH", pin_hash), \
+             patch.object(config, "PIN", ""), \
              patch.object(sessao, "estado", side_effect=estado_misto), \
              patch.object(teclado, "disponivel", return_value=True), \
              patch.object(teclado, "ler_linha", return_value="1234"), \

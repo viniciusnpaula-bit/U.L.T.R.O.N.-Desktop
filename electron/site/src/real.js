@@ -94,7 +94,12 @@ export class RealTransport {
       this.onEvent({
         event: 'CONFIRMATION_REQUIRED',
         request_id: event.request_id,
-        data: { message: event.message, risk: event.risk, requires_pin: event.requires_pin },
+        data: {
+          message: event.message,
+          risk: event.risk,
+          requires_pin: event.requires_pin,
+          operation_digest: event.operation_digest,
+        },
       });
     } else if (event.type === 'session_locked') {
       this.onEvent({ event: 'SESSION_LOCKED', data: { motivo: event.motivo } });
@@ -147,7 +152,30 @@ export class RealTransport {
   conversation() { return this.bridge.conversation(); }
   clearConversation() { return this.bridge.clearConversation(); }
   selectMicrophone(deviceId) { return this.bridge.selectMicrophone(deviceId); }
-  confirm(requestId, approved, pin) { return this.bridge.confirmation(requestId, approved, pin); }
+  confirm(requestId, approved, pin, operationDigest) {
+    if (operationDigest === undefined) {
+      return this.bridge.confirmation(requestId, approved, pin);
+    }
+    return this.bridge.confirmation(requestId, approved, pin, operationDigest);
+  }
+  onboardingStatus() { return this.bridge.onboardingStatus ? this.bridge.onboardingStatus() : Promise.resolve(null); }
+  onboardingSetProvider(provider, apiKey, makePrimary) {
+    return this.bridge.onboardingSetProvider
+      ? this.bridge.onboardingSetProvider(provider, apiKey, makePrimary)
+      : Promise.resolve(null);
+  }
+  onboardingTestAi(provider) { return this.bridge.onboardingTestAi ? this.bridge.onboardingTestAi(provider) : Promise.resolve(null); }
+  onboardingSetPin(pin, currentPin) {
+    return this.bridge.onboardingSetPin ? this.bridge.onboardingSetPin(pin, currentPin) : Promise.resolve(null);
+  }
+  onboardingComplete(diagnosticMode, skippedSteps) {
+    return this.bridge.onboardingComplete
+      ? this.bridge.onboardingComplete(diagnosticMode, skippedSteps)
+      : Promise.resolve(null);
+  }
+  onboardingReopen() { return this.bridge.onboardingReopen ? this.bridge.onboardingReopen() : Promise.resolve(null); }
+  diagnosticsReport() { return this.bridge.diagnosticsReport ? this.bridge.diagnosticsReport() : Promise.resolve(null); }
+  microfoneTestar() { return this.bridge.microfoneTestar ? this.bridge.microfoneTestar() : Promise.resolve(null); }
   unlockInfo() { return this.bridge.unlockInfo(); }
   undoList() { return this.bridge.undoList(); }
   tarefasListar() { return this.bridge.tarefasListar ? this.bridge.tarefasListar() : Promise.resolve({ tarefas: [], ativas: 0 }); }
@@ -182,6 +210,9 @@ export class RealTransport {
   }
   mobilePairingRevoke(deviceId) {
     return this.bridge.mobilePairingRevoke ? this.bridge.mobilePairingRevoke(deviceId) : Promise.resolve(null);
+  }
+  configureMobileFirewall() {
+    return this.bridge.configureMobileFirewall ? this.bridge.configureMobileFirewall() : Promise.resolve(null);
   }
   telemetrySubscribe(action, opts) {
     return this.bridge.mobileTelemetrySubscribe

@@ -73,6 +73,9 @@ DIR_RELATORIOS = DIR_DADOS / "relatorios"
 ARQUIVO_FLUXOS = DIR_DADOS / "fluxos.json"
 ARQUIVO_SESSAO = DIR_DADOS / "sessao.json"
 ARQUIVO_DESFAZER_DIR = DIR_DADOS / "desfazer"
+ARQUIVO_ONBOARDING = DIR_DADOS / "onboarding.json"
+ARQUIVO_PREFS_MIC = DIR_DADOS / "microphone.json"
+ARQUIVO_RUNTIME_STATE = DIR_DADOS / "runtime_state.json"
 ARQUIVO_ENV = DIR_CONFIG / ".env"
 
 
@@ -80,7 +83,7 @@ def reconfigurar_diretorios() -> dict[str, Path]:
     """Reavalia as variáveis de ambiente e atualiza todos os caminhos de dados e configuração."""
     global MODO_EXECUCAO, DIR_INSTALACAO, DIR_DADOS, DIR_CONFIG, DIR_LOGS
     global ARQUIVO_BANCO, ARQUIVO_COFRE, ARQUIVO_CHAVE_COFRE, ARQUIVO_MOBILE_PAIRING, DIR_SKILLS, DIR_RELATORIOS
-    global ARQUIVO_FLUXOS, ARQUIVO_SESSAO, ARQUIVO_DESFAZER_DIR, ARQUIVO_ENV
+    global ARQUIVO_FLUXOS, ARQUIVO_SESSAO, ARQUIVO_DESFAZER_DIR, ARQUIVO_ONBOARDING, ARQUIVO_PREFS_MIC, ARQUIVO_RUNTIME_STATE, ARQUIVO_ENV
 
     MODO_EXECUCAO = _determinar_modo()
     DIR_INSTALACAO = BASE
@@ -127,6 +130,9 @@ def reconfigurar_diretorios() -> dict[str, Path]:
     ARQUIVO_FLUXOS = DIR_DADOS / "fluxos.json"
     ARQUIVO_SESSAO = DIR_DADOS / "sessao.json"
     ARQUIVO_DESFAZER_DIR = DIR_DADOS / "desfazer"
+    ARQUIVO_ONBOARDING = DIR_DADOS / "onboarding.json"
+    ARQUIVO_PREFS_MIC = DIR_DADOS / "microphone.json"
+    ARQUIVO_RUNTIME_STATE = DIR_DADOS / "runtime_state.json"
     ARQUIVO_ENV = DIR_CONFIG / ".env"
 
     return {
@@ -471,6 +477,11 @@ try:
     JANELA_SEGUIMENTO = max(0.0, float(_env("JANELA_SEGUIMENTO", "15") or 15))
 except ValueError:
     JANELA_SEGUIMENTO = 15.0
+# Segundos sem precisar do nome quando o assistente acabou de fazer uma pergunta ao usuário.
+try:
+    JANELA_PERGUNTA = max(JANELA_SEGUIMENTO, float(_env("JANELA_PERGUNTA", "45") or 45))
+except ValueError:
+    JANELA_PERGUNTA = 45.0
 # Bloqueio automático da sessão após N minutos sem uso (0 desliga).
 try:
     SESSAO_MINUTOS = max(0.0, float(_env("ULTRON_SESSAO_MINUTOS", "60") or 60))
@@ -508,12 +519,41 @@ MOBILE_CLOCK_SKEW_S = max(5, min(300, _num_env("ULTRON_MOBILE_CLOCK_SKEW_S", 60,
 MOBILE_ALLOW_NON_PRIVATE = (_env("ULTRON_MOBILE_ALLOW_NON_PRIVATE_CLIENTS", "0") or "0").lower() in (
     "1", "sim", "true", "on")
 
+def definir_provedor_primario(provedor: str) -> list[str]:
+    """Coloca um provedor válido no topo da ordem PROVEDORES em memória."""
+    alvo = str(provedor or "").strip().lower()
+    validos = set(URLS)
+    if alvo not in validos:
+        raise ValueError(f"Provedor desconhecido: {provedor}")
+    nova_ordem = [alvo] + [p for p in PROVEDORES if p != alvo]
+    PROVEDORES[:] = nova_ordem
+    return list(PROVEDORES)
+
+
+def _aplicar_preferencia_onboarding() -> None:
+    try:
+        if not ARQUIVO_ONBOARDING.is_file():
+            return
+        import json as _json
+        dados = _json.loads(ARQUIVO_ONBOARDING.read_text(encoding="utf-8"))
+        if isinstance(dados, dict):
+            prim = str(dados.get("primary_provider") or "").strip().lower()
+            if prim in URLS:
+                definir_provedor_primario(prim)
+    except Exception:
+        pass
+
+
+_aplicar_preferencia_onboarding()
+
 # O cofre cifrado (dados/cofre.json) tem precedência sobre o .env. Falha aqui nunca
 # impede o app de abrir: o .env continua valendo.
 try:
     import cofre as _cofre
     if hasattr(_cofre, "aplicar_na_config"):
         _cofre.aplicar_na_config()
+    if hasattr(_cofre, "migrar_pin_legado"):
+        _cofre.migrar_pin_legado()
     if hasattr(_cofre, "_redacao_extra"):
         _cofre._redacao_extra()
 except Exception as _erro:      # noqa: BLE001 - inicialização não pode quebrar

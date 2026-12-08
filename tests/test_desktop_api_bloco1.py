@@ -44,6 +44,8 @@ class FakeRuntime:
 
 class TestDesktopApiBloco1(unittest.TestCase):
     def setUp(self):
+        import sessao
+        sessao.desbloquear("pin")
         self.runtime = FakeRuntime()
         self.token = secrets.token_hex(16)
         self.server, self.origin_url = create_server(self.runtime, self.token, host="127.0.0.1", port=0)
@@ -53,9 +55,11 @@ class TestDesktopApiBloco1(unittest.TestCase):
         self.base_url = f"{self.origin_url}/api/v1/"
 
     def tearDown(self):
+        import sessao
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2.0)
+        sessao.bloquear()
 
     def _request(self, method, path, data=None):
         url = self.base_url + path

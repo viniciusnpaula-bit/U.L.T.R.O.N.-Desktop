@@ -1,7 +1,7 @@
-"""vigilancia_disco.py: Worker em segundo plano para automações do Bloco 1.
+"""vigilancia_disco.py: Worker em segundo plano para monitoramento consultivo do Bloco 1.
 
-Monitora Downloads, capturas antigas, uso de disco e unidades USB ociosas.
-Só executa ações quando Modo Admin Operacional estiver ativo e a sessão desbloqueada.
+Monitora Downloads, capturas antigas, uso de disco e unidades USB ociosas em modo somente leitura,
+quando a sessão está desbloqueada, sem executar mutações destrutivas sem confirmação.
 """
 import logging
 import threading
@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 import disco_ops
-import seguranca
+import sessao
 
 _log = logging.getLogger("ultron.vigilancia_disco")
 
@@ -59,75 +59,71 @@ class VigilanciaDisco:
             "ultimo_relatorio": self._ultimo_relatorio,
         }
 
+    def _pode_monitorar(self) -> bool:
+        return bool(sessao.esta_desbloqueada())
+
     def _executar_rotina_downloads(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco1"):
+        if not self._pode_monitorar():
             return
         cfg = disco_ops.carregar_config_bloco1() if cfg is None else cfg
         if not cfg.get("downloads_pdf_ativo"):
             return
         try:
-            res = disco_ops.organizar_pdf_downloads(aplicar=True)
-            if res.get("renomeados", 0) > 0:
-                self._ultimo_relatorio = f"PDFs renomeados em Downloads: {res['renomeados']}"
+            res = disco_ops.organizar_pdf_downloads(aplicar=False)
+            if res.get("total", 0) > 0:
+                self._ultimo_relatorio = f"Prévia consultiva de PDFs em Downloads: {res['total']}"
                 _log.info(self._ultimo_relatorio)
         except Exception as e:
             _log.warning("Erro na rotina de downloads: %s", e)
 
     def _executar_rotina_prints(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco1"):
+        if not self._pode_monitorar():
             return
         cfg = disco_ops.carregar_config_bloco1() if cfg is None else cfg
         if not cfg.get("capturas_desktop_ativo"):
             return
         try:
             dias = cfg.get("capturas_dias", 7)
-            res = disco_ops.arquivar_capturas_desktop(dias=dias, executar=True)
-            if res.get("movidos", 0) > 0:
-                self._ultimo_relatorio = f"Capturas de tela arquivadas: {res['movidos']}"
+            res = disco_ops.arquivar_capturas_desktop(dias=dias, executar=False)
+            candidatos = res.get("candidatos", res.get("movidos", 0))
+            if candidatos > 0:
+                self._ultimo_relatorio = f"Capturas antigas aguardando confirmação: {candidatos}"
                 _log.info(self._ultimo_relatorio)
         except Exception as e:
             _log.warning("Erro na rotina de prints: %s", e)
 
     def _executar_rotina_usb(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco1"):
+        if not self._pode_monitorar():
             return
         cfg = disco_ops.carregar_config_bloco1() if cfg is None else cfg
         if not cfg.get("usb_ejetar_ativo"):
             return
-        try:
-            minutos = max(1, cfg.get("usb_ocioso_seg", 300) // 60)
-            res = disco_ops.ejetar_usb_ocioso(minutos_ocioso=minutos)
-            ejetadas = res.get("ejetadas", [])
-            if ejetadas:
-                self._ultimo_relatorio = f"Unidades USB ejetadas por inatividade: {', '.join(ejetadas)}"
-                _log.info(self._ultimo_relatorio)
-        except Exception as e:
-            _log.warning("Erro na rotina USB: %s", e)
+        _log.debug("Monitoramento USB consultivo ativo (ejeção automática desativada por segurança).")
 
     def _executar_rotina_disco(self, cfg: dict[str, Any] | None = None):
-        if not seguranca.modo_admin_ativo("bloco1"):
+        if not self._pode_monitorar():
             return
         cfg = disco_ops.carregar_config_bloco1() if cfg is None else cfg
         if not cfg.get("disco_alerta_ativo"):
             return
         agora = time.time()
-        # Cooldown de 6 horas entre limpezas automáticas
+        # Cooldown de 6 horas entre varreduras consultivas de disco
         if agora - self._ultima_limpeza_disco < 21600:
             return
         try:
             limite = cfg.get("disco_limite_pct", 80)
-            res = disco_ops.limpar_disco(executar=True, limite_pct=limite)
-            if res.get("executado"):
-                self._ultima_limpeza_disco = agora
-                mb = res.get("caches_navegador", {}).get("bytes_liberados", 0) / (1024 * 1024)
-                self._ultimo_relatorio = f"Limpeza automática executada: {mb:.1f} MB liberados em caches."
+            res = disco_ops.limpar_disco(executar=False, limite_pct=limite)
+            self._ultima_limpeza_disco = agora
+            mb = res.get("caches_navegador", {}).get("bytes_liberados", 0) / (1024 * 1024)
+            if mb > 0:
+                self._ultimo_relatorio = f"Alerta consultivo de disco: {mb:.1f} MB recuperáveis (aguarda confirmação)."
                 _log.info(self._ultimo_relatorio)
         except Exception as e:
             _log.warning("Erro na rotina de disco: %s", e)
 
     def _loop(self):
         while not self._parar_evento.is_set():
-            if not seguranca.modo_admin_ativo("bloco1"):
+            if not self._pode_monitorar():
                 self._parar_evento.wait(timeout=5.0)
                 continue
 

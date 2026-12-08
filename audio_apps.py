@@ -195,6 +195,24 @@ def _construir_endpoint_volume():
     return IAudioEndpointVolume
 
 
+def _construir_meter_information():
+    """Define sob demanda a interface COM IAudioMeterInformation (medidor de pico WASAPI)."""
+    from ctypes import HRESULT, POINTER, c_float, c_uint
+    from comtypes import COMMETHOD, GUID, IUnknown
+
+    class IAudioMeterInformation(IUnknown):
+        _iid_ = GUID("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+        _methods_ = [
+            COMMETHOD([], HRESULT, "GetPeakValue", (["out"], POINTER(c_float), "pfPeak")),
+            COMMETHOD([], HRESULT, "GetMeteringChannelCount", (["out"], POINTER(c_uint), "pnChannelCount")),
+            COMMETHOD([], HRESULT, "GetChannelsPeakValues", (["in"], c_uint, "u32ChannelCount"),
+                      (["out"], POINTER(c_float), "afPeakValues")),
+            COMMETHOD([], HRESULT, "QueryHardwareSupport", (["out"], POINTER(c_uint), "pdwHardwareSupportMask")),
+        ]
+
+    return IAudioMeterInformation
+
+
 def _construir_interfaces_wasapi():
     """Define sob demanda as interfaces COM do Core Audio via comtypes."""
     from ctypes import HRESULT, POINTER, c_float, c_int, c_uint, c_void_p, c_wchar_p
@@ -324,6 +342,7 @@ def _sessoes_wasapi():
         raise RuntimeError("Controle de volume por aplicativo disponível apenas no Windows.")
 
     import comtypes
+    _configurar_comtypes_cache()
 
     hr = ctypes.windll.ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
     precisa_uninit = hr in (0, 1)
@@ -639,6 +658,18 @@ def controlar_volume_app(
         return f"Não consegui ajustar o volume de '{nome_app}': {e}"
 
 
+def _configurar_comtypes_cache() -> None:
+    """Redireciona geração de bindings comtypes para fora da pasta de instalação."""
+    try:
+        import config
+        cache_dir = config.DIR_DADOS / "cache" / "comtypes"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        import comtypes.client  # type: ignore
+        comtypes.client.gen_dir = str(cache_dir)
+    except Exception:
+        pass
+
+
 def definir_volume_mestre(nivel: int) -> int:
     """Define o volume mestre do dispositivo de saída padrão via WASAPI (0..100)."""
     if sys.platform != "win32":
@@ -646,6 +677,7 @@ def definir_volume_mestre(nivel: int) -> int:
 
     alvo = max(0, min(100, int(nivel)))
     import comtypes
+    _configurar_comtypes_cache()
 
     hr = ctypes.windll.ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
     precisa_uninit = hr in (0, 1)
@@ -670,5 +702,118 @@ def definir_volume_mestre(nivel: int) -> int:
         if precisa_uninit:
             try:
                 ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def obter_volume_mestre() -> dict:
+    """Lê o volume mestre (0..100) e estado de mudo do dispositivo de saída padrão via WASAPI."""
+    if sys.platform != "win32":
+        return {"ok": False, "volume": 50, "muted": False}
+
+    import comtypes
+    _configurar_comtypes_cache()
+
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    hr = ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+    precisa_uninit = hr in (0, 1)
+    com_refs: list[object] = []
+    try:
+        clsid_enum, imm_enum, _mgr_cls, _ctl2_cls, _vol_cls = _construir_interfaces_wasapi()
+        ep_vol_cls = _construir_endpoint_volume()
+        enumerador = comtypes.CoCreateInstance(clsid_enum, imm_enum, comtypes.CLSCTX_ALL)
+        com_refs.append(enumerador)
+        dispositivo = enumerador.GetDefaultAudioEndpoint(_E_RENDER, 1)
+        com_refs.append(dispositivo)
+        iface = dispositivo.Activate(ep_vol_cls._iid_, comtypes.CLSCTX_ALL, None)
+        com_refs.append(iface)
+        endpoint_vol = iface.QueryInterface(ep_vol_cls)
+        com_refs.append(endpoint_vol)
+        scalar = float(endpoint_vol.GetMasterVolumeLevelScalar())
+        muted = bool(endpoint_vol.GetMute())
+        volume = max(0, min(100, int(round(scalar * 100))))
+        return {"ok": True, "volume": volume, "muted": muted}
+    except Exception:
+        return {"ok": False, "volume": 50, "muted": False}
+    finally:
+        com_refs.clear()
+        if precisa_uninit:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def definir_mudo_mestre(muted: bool) -> dict:
+    """Define o estado de mudo do dispositivo de saída padrão via WASAPI."""
+    if sys.platform != "win32":
+        return {"ok": False, "volume": 50, "muted": bool(muted)}
+
+    import comtypes
+    _configurar_comtypes_cache()
+
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    hr = ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+    precisa_uninit = hr in (0, 1)
+    com_refs: list[object] = []
+    try:
+        clsid_enum, imm_enum, _mgr_cls, _ctl2_cls, _vol_cls = _construir_interfaces_wasapi()
+        ep_vol_cls = _construir_endpoint_volume()
+        enumerador = comtypes.CoCreateInstance(clsid_enum, imm_enum, comtypes.CLSCTX_ALL)
+        com_refs.append(enumerador)
+        dispositivo = enumerador.GetDefaultAudioEndpoint(_E_RENDER, 1)
+        com_refs.append(dispositivo)
+        iface = dispositivo.Activate(ep_vol_cls._iid_, comtypes.CLSCTX_ALL, None)
+        com_refs.append(iface)
+        endpoint_vol = iface.QueryInterface(ep_vol_cls)
+        com_refs.append(endpoint_vol)
+        endpoint_vol.SetMute(1 if muted else 0, None)
+        scalar = float(endpoint_vol.GetMasterVolumeLevelScalar())
+        volume = max(0, min(100, int(round(scalar * 100))))
+        return {"ok": True, "volume": volume, "muted": bool(muted)}
+    except Exception:
+        return {"ok": False, "volume": 50, "muted": bool(muted)}
+    finally:
+        com_refs.clear()
+        if precisa_uninit:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def obter_pico_saida_wasapi() -> float:
+    """Retorna o nível de pico instantâneo (0.0..1.0) da saída padrão WASAPI, com fallback seguro 0.0."""
+    if sys.platform != "win32":
+        return 0.0
+
+    import comtypes
+
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    hr = ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
+    precisa_uninit = hr in (0, 1)
+    com_refs: list[object] = []
+    try:
+        clsid_enum, imm_enum, _mgr_cls, _ctl2_cls, _vol_cls = _construir_interfaces_wasapi()
+        meter_cls = _construir_meter_information()
+        enumerador = comtypes.CoCreateInstance(clsid_enum, imm_enum, comtypes.CLSCTX_ALL)
+        com_refs.append(enumerador)
+        dispositivo = enumerador.GetDefaultAudioEndpoint(_E_RENDER, 1)
+        com_refs.append(dispositivo)
+        iface = dispositivo.Activate(meter_cls._iid_, comtypes.CLSCTX_ALL, None)
+        com_refs.append(iface)
+        meter = iface.QueryInterface(meter_cls)
+        com_refs.append(meter)
+        pico = float(meter.GetPeakValue())
+        if pico != pico:  # NaN guard
+            return 0.0
+        return max(0.0, min(1.0, pico))
+    except Exception:
+        return 0.0
+    finally:
+        com_refs.clear()
+        if precisa_uninit:
+            try:
+                ole32.CoUninitialize()
             except Exception:
                 pass

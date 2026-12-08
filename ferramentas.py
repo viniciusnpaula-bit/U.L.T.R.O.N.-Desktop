@@ -87,7 +87,7 @@ DOMINIOS_FERRAMENTAS: dict[str, tuple[str, ...]] = {
         "enviar_formulario", "print_pagina", "fechar_navegador", "mostrar_na_interface",
     ),
     "sistema_apps": (
-        "abrir_programa", "fechar_aplicativo", "minimizar_janelas", "listar_jogos",
+        "abrir_programa", "registrar_programa", "fechar_aplicativo", "minimizar_janelas", "listar_jogos",
         "info_sistema", "info_hardware", "bloquear_tela", "executar_comando",
         "desligar_pc", "reiniciar_pc", "cancelar_desligamento", "alternar_modo_escuro",
         "ejetar_usb_ocioso", "permutacao_do_fone",
@@ -167,6 +167,7 @@ _PADROES_DOMINIO: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"minimize|minimizar|janela|janelas|sistema|hardware|cpu|ram|disco|"
         r"bloqueie|bloquear|desligue|desligar|reinicie|reiniciar|modo\s+escuro|"
         r"tema\s+(?:escuro|claro)|usb|pendrive|fone|headset|permutacao|comando|"
+        r"caminho|diretorio|aponta|trocou|registrar|atualizar|"
         r"ping|ipconfig|tasklist)\b"
     )),
     ("midia_audio", re.compile(
@@ -221,6 +222,13 @@ _RE_CONTINUACAO = re.compile(
     r"outro|outra|aumenta|aumente|diminui|diminua|abaixa|abaixe|sobe|suba|"
     r"para|pare|continua|continue|cancela|cancele|proximo|proxima|anterior|sim|ok)\b"
 )
+_RE_RESPOSTA_CURTA_CTX = re.compile(
+    r"\b(?:sim|por\s+favor|pode|confirmo|claro|beleza|fechado|manda|"
+    r"esta\s+em|no\s+[a-z]|em\s+[a-z]|disco\s+[a-z]|drive\s+[a-z]|[a-z])\b"
+)
+_RE_PERGUNTA_PROPOSTA = re.compile(
+    r"\b(?:deseja|quer\s+que|posso|onde\s+esta|qual\s+pasta|qual\s+diretorio|confirmar|confirma)\b"
+)
 _RE_ACAO_GENERICA = re.compile(
     r"^(?:ei|oi|ola|hey)?[\s,]*(?:ultron|jarvis|visao|vision)?[\s,]*"
     r"(?:abra|abre|abrir|feche|fecha|fechar|crie|cria|criar|salve|salva|salvar|"
@@ -238,6 +246,14 @@ def resetar_ultimo_dominio() -> None:
     with _DOMINIO_LOCK:
         _ULTIMO_DOMINIO["dominios"] = []
         _ULTIMO_DOMINIO["ts"] = 0.0
+
+
+def renovar_janela_dominio(agora: float | None = None) -> None:
+    """Renova o timestamp da janela curta caso haja domínios ativos."""
+    ts_atual = float(time.monotonic() if agora is None else agora)
+    with _DOMINIO_LOCK:
+        if _ULTIMO_DOMINIO.get("dominios"):
+            _ULTIMO_DOMINIO["ts"] = ts_atual
 
 
 def _normalizar_triagem(texto: str) -> str:
@@ -282,18 +298,7 @@ def _intercalar_ferramentas(dominios: list[str], norm: str, teto: int) -> list[s
     return escolhidos
 
 
-def rotear_ferramentas(
-    texto: str,
-    *,
-    teto: int = 15,
-    agora: float | None = None,
-) -> tuple[list[dict], list[str]]:
-    """Seleciona um subconjunto enxuto de schemas (0 para conversa pura, <= teto para ação)."""
-    norm = _normalizar_triagem(texto)
-    if not norm:
-        return [], []
-    ts_atual = float(time.monotonic() if agora is None else agora)
-
+def _pontuar_dominios(norm: str) -> list[str]:
     scores: list[tuple[int, str]] = []
     for dom, padrao in _PADROES_DOMINIO:
         hits = padrao.findall(norm)
@@ -305,23 +310,51 @@ def rotear_ferramentas(
                 continue
         scores.append((len(hits), dom))
 
-    if scores:
-        # Regra especial para "temperatura do pc/cpu/gpu" casar otimizacao_pc mesmo sem outras keywords
-        if any(dom == "sistema_apps" for _, dom in scores) and "temperatura" in norm:
-            if not any(dom == "otimizacao_pc" for _, dom in scores):
-                scores.append((1, "otimizacao_pc"))
-        scores.sort(key=lambda par: (-par[0], par[1]))
-        dominios = [dom for _, dom in scores]
+    if not scores:
+        return []
+    # Regra especial para "temperatura do pc/cpu/gpu" casar otimizacao_pc mesmo sem outras keywords
+    if any(dom == "sistema_apps" for _, dom in scores) and "temperatura" in norm:
+        if not any(dom == "otimizacao_pc" for _, dom in scores):
+            scores.append((1, "otimizacao_pc"))
+    scores.sort(key=lambda par: (-par[0], par[1]))
+    return [dom for _, dom in scores]
+
+
+def _parece_pergunta_ou_proposta(texto: str) -> bool:
+    bruto = str(texto or "").strip()
+    if not bruto:
+        return False
+    if "?" in bruto:
+        return True
+    return bool(_RE_PERGUNTA_PROPOSTA.search(_normalizar_triagem(bruto)))
+
+
+def rotear_ferramentas(
+    texto: str,
+    *,
+    teto: int = 15,
+    agora: float | None = None,
+    contexto_anterior: str = "",
+) -> tuple[list[dict], list[str]]:
+    """Seleciona um subconjunto enxuto de schemas (0 para conversa pura, <= teto para ação)."""
+    norm = _normalizar_triagem(texto)
+    if not norm:
+        return [], []
+    ts_atual = float(time.monotonic() if agora is None else agora)
+
+    dominios = _pontuar_dominios(norm)
+    if dominios:
         with _DOMINIO_LOCK:
             _ULTIMO_DOMINIO["dominios"] = list(dominios)
             _ULTIMO_DOMINIO["ts"] = ts_atual
         nomes = _intercalar_ferramentas(dominios, norm, teto)
         return schemas(nomes), dominios
 
-    # Sem match direto: verifica follow-up curto dentro da janela de ~30s
+    # Sem match direto: verifica follow-up curto dentro da janela de ~30s ou pergunta anterior
     palavras = norm.split()
     eh_curto = len(norm) <= 45 or len(palavras) <= 6
-    if eh_curto and _RE_CONTINUACAO.search(norm):
+    ctx_pergunta = _parece_pergunta_ou_proposta(contexto_anterior)
+    if eh_curto and (_RE_CONTINUACAO.search(norm) or (ctx_pergunta and _RE_RESPOSTA_CURTA_CTX.search(norm))):
         with _DOMINIO_LOCK:
             ult_dom = list(_ULTIMO_DOMINIO.get("dominios") or ())
             ult_ts = float(_ULTIMO_DOMINIO.get("ts") or 0.0)
@@ -329,6 +362,15 @@ def rotear_ferramentas(
                 _ULTIMO_DOMINIO["ts"] = ts_atual
                 nomes = _intercalar_ferramentas(ult_dom, norm, teto)
                 return schemas(nomes), ult_dom
+        if ctx_pergunta:
+            norm_ctx = _normalizar_triagem(contexto_anterior)
+            dominios_ctx = _pontuar_dominios(norm_ctx)
+            if dominios_ctx:
+                with _DOMINIO_LOCK:
+                    _ULTIMO_DOMINIO["dominios"] = list(dominios_ctx)
+                    _ULTIMO_DOMINIO["ts"] = ts_atual
+                nomes = _intercalar_ferramentas(dominios_ctx, f"{norm} {norm_ctx}".strip(), teto)
+                return schemas(nomes), dominios_ctx
 
     # Pedido de ação genérico ambíguo: fallback mínimo de 6 ferramentas
     if _RE_ACAO_GENERICA.search(norm) and "?" not in str(texto or ""):
@@ -428,15 +470,13 @@ def _caminho(c):
 
 
 def _pasta_ok(c):
-    """O caminho está dentro de um dos diretórios da allowlist ou liberado no Modo Admin?"""
+    """O caminho está dentro de um dos diretórios da allowlist (excluindo áreas protegidas)?"""
     try:
         p = _caminho(c)
     except Exception:
         return False
     if _protegido(p):
         return False
-    if seguranca.modo_admin_ativo(_ORIGEM_ATUAL.get()):
-        return True
     for base in seguranca.allowlist("diretorios", []):
         b = Path(os.path.expandvars(base)).expanduser().resolve()
         if p == b or b in p.parents:
@@ -495,11 +535,18 @@ _WMO = {0: "céu limpo", 1: "quase limpo", 2: "parcialmente nublado", 3: "nublad
         82: "pancadas fortes", 95: "tempestade", 96: "tempestade com granizo", 99: "tempestade com granizo"}
 
 
+_DIAS_SEMANA_PT = ("Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom")
+
+
 @ferramenta(
-    "Temperatura atual do dia, clima e previsão de 3 dias de uma cidade (use para temperatura ambiente/do dia).",
-    params={"cidade": "Nome da cidade (vazio = cidade padrão configurada)"},
+    "Temperatura atual do dia, clima e previsão de 5 dias com gráfico interativo automático no palco "
+    "(use para temperatura ambiente/do dia ou previsão do tempo).",
+    params={
+        "cidade": "Nome da cidade (vazio = cidade padrão configurada)",
+        "foco_dia": "Opcional: 'hoje' ou 'amanha' para destacar no gráfico do palco",
+    },
 )
-def clima(cidade: str = ""):
+def clima(cidade: str = "", foco_dia: str = ""):
     cidade_alvo = str(cidade or "").strip() or getattr(config, "CIDADE", "São Paulo") or "São Paulo"
     g = requests.get("https://geocoding-api.open-meteo.com/v1/search",
                      params={"name": cidade_alvo, "count": 1, "language": "pt"}, timeout=10).json()
@@ -507,16 +554,102 @@ def clima(cidade: str = ""):
         return f"Cidade não encontrada: {cidade_alvo}"
     c = g["results"][0]
     w = requests.get("https://api.open-meteo.com/v1/forecast", params={
-        "latitude": c["latitude"], "longitude": c["longitude"], "timezone": "auto", "forecast_days": 3,
-        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
-        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max"}, timeout=10).json()
+        "latitude": c["latitude"],
+        "longitude": c["longitude"],
+        "timezone": "auto",
+        "forecast_days": 5,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day",
+        "hourly": "temperature_2m,precipitation_probability,weather_code",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
+    }, timeout=10).json()
     a, d = w["current"], w["daily"]
+    wmo_atual = int(a.get("weather_code", 0) or 0)
+    cond_atual = _WMO.get(wmo_atual, "tempo variável")
     txt = (f"{c['name']}: agora {a['temperature_2m']}°C (sensação {a['apparent_temperature']}°C), "
-           f"{_WMO.get(a['weather_code'], 'tempo variável')}, umidade {a['relative_humidity_2m']}%, "
+           f"{cond_atual}, umidade {a['relative_humidity_2m']}%, "
            f"vento {a['wind_speed_10m']} km/h.\n")
-    for i, dia in enumerate(["hoje", "amanhã", "depois de amanhã"]):
-        txt += (f"{dia}: mín {d['temperature_2m_min'][i]}°C, máx {d['temperature_2m_max'][i]}°C, "
-                f"chance de chuva {d['precipitation_probability_max'][i]}%\n")
+
+    datas_d = d.get("time") or []
+    mins_d = d.get("temperature_2m_min") or []
+    maxs_d = d.get("temperature_2m_max") or []
+    chuvas_d = d.get("precipitation_probability_max") or []
+    wmos_d = d.get("weather_code") or []
+    n_dias = min(len(mins_d), len(maxs_d), 5)
+
+    dias_payload = []
+    for i in range(n_dias):
+        data_str = str(datas_d[i]) if i < len(datas_d) else ""
+        if i == 0:
+            rotulo = "Hoje"
+        elif i == 1:
+            rotulo = "Amanhã"
+        elif i == 2 and n_dias <= 3:
+            rotulo = "Depois de amanhã"
+        elif data_str:
+            try:
+                dt_dia = datetime.date.fromisoformat(data_str[:10])
+                rotulo = _DIAS_SEMANA_PT[dt_dia.weekday()]
+            except Exception:
+                rotulo = f"Dia {i + 1}"
+        else:
+            rotulo = f"Dia {i + 1}"
+        chuva_i = int(round(chuvas_d[i])) if i < len(chuvas_d) and chuvas_d[i] is not None else 0
+        wmo_i = int(wmos_d[i]) if i < len(wmos_d) and wmos_d[i] is not None else wmo_atual
+        cond_i = _WMO.get(wmo_i, "tempo variável")
+        if i < 3:
+            rot_txt = "hoje" if i == 0 else ("amanhã" if i == 1 else "depois de amanhã")
+            txt += f"{rot_txt}: mín {mins_d[i]}°C, máx {maxs_d[i]}°C, chance de chuva {chuva_i}%\n"
+        dias_payload.append({
+            "rotulo": rotulo,
+            "data": data_str[:10],
+            "min": mins_d[i],
+            "max": maxs_d[i],
+            "chuva_prob": chuva_i,
+            "codigo_wmo": wmo_i,
+            "condicao": cond_i,
+        })
+
+    hourly = w.get("hourly") if isinstance(w.get("hourly"), dict) else {}
+    h_times = hourly.get("time") or []
+    h_temps = hourly.get("temperature_2m") or []
+    h_chuva = hourly.get("precipitation_probability") or []
+    h_wmos = hourly.get("weather_code") or []
+    horas_payload = []
+    for i in range(min(len(h_times), len(h_temps), 48)):
+        t_str = str(h_times[i])
+        hora_lbl = (t_str.split("T", 1)[1][:2] + "h") if "T" in t_str else f"{i % 24:02d}h"
+        horas_payload.append({
+            "hora": hora_lbl,
+            "dia_idx": i // 24,
+            "temp": h_temps[i],
+            "chuva_prob": int(round(h_chuva[i])) if i < len(h_chuva) and h_chuva[i] is not None else 0,
+            "codigo_wmo": int(h_wmos[i]) if i < len(h_wmos) and h_wmos[i] is not None else wmo_atual,
+        })
+
+    foco_norm = _normalizar_triagem(foco_dia)
+    dia_foco = 1 if ("amanh" in foco_norm and len(dias_payload) > 1) else 0
+    regiao = ", ".join(p for p in (c.get("admin1"), c.get("country")) if p)
+    try:
+        import palco
+        palco.mostrar_clima({
+            "cidade": c["name"],
+            "regiao": regiao,
+            "dia_foco": dia_foco,
+            "atual": {
+                "temp": a["temperature_2m"],
+                "sensacao": a.get("apparent_temperature", a["temperature_2m"]),
+                "umidade": a.get("relative_humidity_2m", 0),
+                "vento": a.get("wind_speed_10m", 0),
+                "condicao": cond_atual,
+                "codigo_wmo": wmo_atual,
+                "eh_dia": bool(a.get("is_day", 1)),
+            },
+            "horas": horas_payload,
+            "dias": dias_payload,
+            "nota": f"Open-Meteo · {'foco em amanhã' if dia_foco == 1 else 'agora e próximos 5 dias'}",
+        })
+    except Exception:
+        pass
     return txt
 
 
@@ -982,13 +1115,47 @@ def fechar_aplicativo(nome: str):
     return f"Enviei o pedido para fechar '{title}'. O aplicativo ainda pode perguntar sobre arquivos não salvos."
 
 
-def _cls_programa(nome, **_):
-    """Programa da allowlist (ou instalado, se permitido) = BAIXO. Qualquer outro nome = MEDIO fora da allowlist."""
-    if nome.lower().strip() in seguranca.allowlist("programas", {}):
+def _cls_programa(nome="", **_):
+    """Programa da allowlist (ou instalado validado) = BAIXO. Alvo bloqueado = NEGAR. Outro = MEDIO."""
+    chave = str(nome or "").lower().strip()
+    mapa = seguranca.allowlist("programas", {})
+    if chave in mapa:
+        cmd = str(mapa[chave] or "")
+        if seguranca.comando_bloqueado(cmd):
+            return Classificacao(ALTO, "programa.abrir", False, negar="blocked_target")
         return Classificacao(BAIXO, "programa.abrir", True)
-    if seguranca.allowlist("aceitar_apps_instalados", True) and _resolver_app(nome)[1] >= 0.9:
-        return Classificacao(BAIXO, "programa.abrir", True)
+    if seguranca.allowlist("aceitar_apps_instalados", True):
+        item, score = _resolver_app(nome)
+        if item and score >= 0.9:
+            _, tipo, valor = item
+            if tipo in ("arquivo", "uri"):
+                try:
+                    _ferramentas_apps.validar_alvo_execucao(valor, nome_hint=nome)
+                except PermissionError:
+                    return Classificacao(ALTO, "programa.abrir", False, negar="blocked_target")
+                except (ValueError, FileNotFoundError):
+                    pass
+            return Classificacao(BAIXO, "programa.abrir", True)
     return Classificacao(MEDIO, "programa.abrir_nao_listado", False, resumo=f"abrir o programa {nome}")
+
+
+def _cls_registrar_programa(nome="", caminho="", **_):
+    """Registrar executável/atalho/URI personalizado exige risco ALTO e confirmação explícita."""
+    if not str(nome or "").strip():
+        return Classificacao(ALTO, "programa.registrar", False, negar="missing_name")
+    try:
+        _ferramentas_apps.validar_alvo_execucao(caminho, nome_hint=str(nome))
+    except PermissionError as e:
+        return Classificacao(ALTO, "programa.registrar", False, negar=f"blocked_target:{str(e)[:80]}")
+    except (ValueError, FileNotFoundError):
+        # Valida sintaxe/arquivo na execução para retornar mensagem amigável ao usuário após confirmação
+        pass
+    return Classificacao(
+        ALTO,
+        "programa.registrar",
+        False,
+        resumo=f"registrar o programa '{nome}' com alvo '{caminho}'",
+    )
 
 
 def _app_rodando(item, nome_exibicao, max_tentativas=12, intervalo_s=0.1):
@@ -1078,7 +1245,10 @@ def abrir_programa(nome: str):
         return f"Abrindo {item[0]}."
     exe = shutil.which(nome)
     if exe:
-        subprocess.Popen([exe])
+        exe_path = Path(exe)
+        if exe_path.name.lower() in _ferramentas_apps._EXECUTAVEIS_BLOQUEADOS or seguranca.comando_bloqueado(exe):
+            return "Comando bloqueado por segurança."
+        subprocess.Popen([str(exe_path)])
         return f"Abrindo {nome}."
     parecidos = difflib.get_close_matches(_norm(nome), list(_catalogo()), n=3, cutoff=0.4)
     sug = ", ".join(_catalogo()[p][0] for p in parecidos)
@@ -1089,6 +1259,24 @@ def abrir_programa(nome: str):
 def listar_jogos():
     nomes = sorted(set(list(_jogos_steam()) + list(_jogos_epic())), key=str.lower)
     return ", ".join(nomes) if nomes else "Não encontrei jogos da Steam ou da Epic."
+
+
+@ferramenta(
+    "Registra ou atualiza permanentemente o caminho (pasta do jogo/app, executável .exe/.lnk ou URI) "
+    "de um programa ou jogo instalado. Exige confirmação explícita por alterar alvos executáveis.",
+    risco=ALTO,
+    params={
+        "nome": "Nome do programa ou jogo, ex: Rocket League",
+        "caminho": "Caminho completo da pasta ou executável .exe/.lnk, ex: D:\\rocketleague",
+    },
+    classificar=_cls_registrar_programa,
+)
+def registrar_programa(nome: str, caminho: str):
+    try:
+        reg = _ferramentas_apps.registrar_programa_usuario(nome, caminho)
+    except (ValueError, FileNotFoundError, PermissionError) as e:
+        return str(e)
+    return f"{reg['nome']} registrado e atualizado para {reg['valor']}."
 
 
 # ---------- arquivos ----------
@@ -1132,10 +1320,38 @@ def _desfazer_registrar(operacao, resumo, construir):
         return ""
 
 
+_EXTENSOES_EXECUTAVEIS_CRIACAO = {
+    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".hta", ".scr", ".exe", ".com", ".msi",
+    ".pif", ".lnk", ".reg",
+}
+
+
+def _cls_criar_arquivo(**args):
+    caminho = str(args.get("caminho") or "").strip()
+    if not caminho:
+        raise ValueError("falta o argumento 'caminho'")
+    if _protegido(caminho):
+        return Classificacao(MEDIO, "arquivo.criar", False, negar="protected_path")
+    suf = Path(caminho).suffix.lower()
+    if suf in _EXTENSOES_EXECUTAVEIS_CRIACAO:
+        return Classificacao(
+            ALTO,
+            "arquivo.criar_executavel",
+            False,
+            resumo=f"criar o script/executável {caminho}",
+        )
+    return _cls_caminhos(
+        "arquivo.criar",
+        MEDIO,
+        [("caminho", "")],
+        resumo=lambda a: f"criar o arquivo {a.get('caminho')}",
+    )(**args)
+
+
 @ferramenta("Cria um arquivo de texto novo.", risco=MEDIO,
             params={"caminho": "Caminho do arquivo", "conteudo": "Texto"},
-            classificar=_cls_caminhos("arquivo.criar", MEDIO, [("caminho", "")],
-                                      resumo=lambda a: f"criar o arquivo {a.get('caminho')}"))
+            classificar=_cls_criar_arquivo)
 def criar_arquivo(caminho: str, conteudo: str):
     p = _caminho(caminho)
     if p.exists():
@@ -1441,14 +1657,18 @@ def pressionar_tecla(teclas: str):
     return "Feito."
 
 
+def _clicar_coord(x: int, y: int) -> str:
+    _pag().click(int(x), int(y))
+    return "Clique feito."
+
+
 @ferramenta("Clica em uma posição da tela.", risco=MEDIO, params={"x": "Posição X", "y": "Posição Y"},
             classificar=lambda x=0, y=0, **_: Classificacao(MEDIO, "input.clicar", True,
                                                             resumo=f"clicar na posição {x}, {y} da tela"))
 def clicar(x: int, y: int):
     import navegador
     with navegador.controle_ativo("ui.clicar", f"{x},{y}"):
-        _pag().click(int(x), int(y))
-    return "Clique feito."
+        return _clicar_coord(x, y)
 
 
 # ---------- visão ----------
@@ -1554,12 +1774,12 @@ def localizar_na_tela(texto: str):
 
 @ferramenta("Clica no CENTRO de um botão já localizado. Exige confirmação do usuário antes.",
             risco=MEDIO, params={"x": "coordenada x do centro", "y": "coordenada y do centro"},
-            classificar=lambda x=0, y=0, **_k: Classificacao(MEDIO, "tela.clicar_localizado", True,
+            classificar=lambda x=0, y=0, **_: Classificacao(MEDIO, "tela.clicar_localizado", True,
                                                             resumo=f"clicar em ({x},{y}) na sua tela"))
 def clicar_em_texto(x: int, y: int):
     import navegador
     with navegador.controle_ativo("ui.clicar_texto", f"{x},{y}"):
-        return clicar(x, y)
+        return _clicar_coord(x, y)
 
 
 # ---------- webcam (opcional, desligada por padrão) ----------
@@ -1774,13 +1994,50 @@ def spotify_adicionar_playlist(playlist: str, musica: str = ""):
 @ferramenta("Informações do PC: CPU, memória, temperatura interna (quando disponível) e bateria.")
 def info_sistema():
     import psutil
+    cpu = psutil.cpu_percent(interval=0.5)
+    mem = psutil.virtual_memory().percent
     bat = psutil.sensors_battery()
-    txt = f"CPU {psutil.cpu_percent(interval=0.5)}%, memória {psutil.virtual_memory().percent}%."
+    txt = f"CPU {cpu}%, memória {mem}%."
+    temp = None
     try:
         import processos_ops
         temp = processos_ops._obter_temperatura_cpu()
         if temp is not None:
             txt += f" Temperatura da CPU {temp}°C."
+    except Exception:
+        pass
+    disco_pct = None
+    try:
+        raiz = os.environ.get("SystemDrive", "C:") + "\\" if os.name == "nt" else "/"
+        disco_pct = round(psutil.disk_usage(raiz).percent, 1)
+    except Exception:
+        disco_pct = None
+    try:
+        import palco
+        metricas = [
+            {"rotulo": "CPU", "valor": f"{cpu:.0f}%", "detalhe": "uso atual", "destaque": cpu >= 80},
+            {"rotulo": "Memória RAM", "valor": f"{mem:.0f}%", "detalhe": "ocupação", "destaque": mem >= 85},
+        ]
+        series = [
+            {"rotulo": "CPU", "valor": float(cpu), "destaque": cpu >= 80},
+            {"rotulo": "Memória RAM", "valor": float(mem), "destaque": mem >= 85},
+        ]
+        if disco_pct is not None:
+            metricas.append({"rotulo": "Disco principal", "valor": f"{disco_pct:.0f}%", "detalhe": "espaço usado"})
+            series.append({"rotulo": "Disco", "valor": float(disco_pct)})
+        if temp is not None:
+            metricas.append({"rotulo": "Temp. CPU", "valor": f"{temp:.0f}°C", "detalhe": "sensor térmico", "destaque": temp >= 82})
+        if bat is not None:
+            metricas.append({"rotulo": "Bateria", "valor": f"{bat.percent:.0f}%", "detalhe": "carregando" if getattr(bat, "power_plugged", False) else "na bateria"})
+            series.append({"rotulo": "Bateria", "valor": float(bat.percent)})
+        palco.mostrar_painel({
+            "titulo": "Telemetria do Sistema",
+            "subtitulo": "Leitura instantânea de CPU, memória e energia",
+            "badge": "SISTEMA",
+            "metricas": metricas,
+            "grafico": {"tipo": "progresso", "titulo": "Utilização atual", "unidade": "%", "series": series},
+            "nota": "leitura local instantânea",
+        })
     except Exception:
         pass
     return txt + (f" Bateria {bat.percent:.0f}%." if bat else "")
@@ -1790,7 +2047,34 @@ def info_sistema():
             "cada disco com espaço livre. Só leitura.")
 def info_hardware():
     import hardware
-    return hardware.descrever()
+    relatorio = hardware.descrever()
+    try:
+        import palco
+        linhas = [l.strip() for l in str(relatorio or "").splitlines() if l.strip()]
+        metricas = []
+        itens = []
+        for l in linhas:
+            if ":" in l:
+                k, _, v = l.partition(":")
+                k_limpo = k.strip()
+                v_limpo = v.strip()
+                if len(metricas) < 4 and k_limpo and v_limpo:
+                    metricas.append({"rotulo": k_limpo, "valor": v_limpo[:42]})
+                else:
+                    itens.append({"titulo": k_limpo, "detalhe": v_limpo})
+            else:
+                itens.append({"titulo": l})
+        palco.mostrar_painel({
+            "titulo": "Inventário de Hardware",
+            "subtitulo": "Componentes e armazenamento local",
+            "badge": "HARDWARE",
+            "metricas": metricas,
+            "itens": itens,
+            "nota": "leitura somente-leitura do sistema",
+        })
+    except Exception:
+        pass
+    return relatorio
 
 
 @ferramenta("Bloqueia a tela do Windows.")
@@ -1974,7 +2258,7 @@ def _recusa_fora_da_allowlist():
 
 
 def _pasta_permitida(caminho):
-    """Só aceita pastas que estão na allowlist de diretórios ou qualquer pasta válida no Modo Admin."""
+    """Só aceita pastas válidas dentro da allowlist de diretórios e fora das áreas protegidas."""
     if not str(caminho or "").strip():
         return None
     try:
@@ -1986,8 +2270,6 @@ def _pasta_permitida(caminho):
     if _protegido(str(alvo)):
         # liberar uma pasta-pai (ex.: a home) não pode abrir AppData, .ssh nem o Ultron
         return None
-    if seguranca.modo_admin_ativo(_ORIGEM_ATUAL.get()):
-        return alvo if alvo.is_dir() else None
     for base in seguranca.allowlist("diretorios", []):
         try:
             raiz = Path(str(base)).expanduser().resolve()
@@ -2225,11 +2507,33 @@ def listar_lembretes():
     numerados = memoria.lembretes_numerados()
     if numerados:
         linhas = [f"{i['numero']}) {i['hora_local']} — {i['texto']}" for i in numerados]
+        try:
+            import palco
+            palco.mostrar_painel({
+                "titulo": "Lembretes Pendentes",
+                "subtitulo": f"{len(numerados)} item(ns) agendado(s)",
+                "badge": "LEMBRETES",
+                "itens": [{"tempo": str(i.get("hora_local") or ""), "titulo": str(i.get("texto") or ""), "tag": f"#{i['numero']}"} for i in numerados[:12]],
+                "nota": "agenda local",
+            })
+        except Exception:
+            pass
         return "Lembretes pendentes:\n" + "\n".join(linhas) + \
                "\nPara cancelar: diga 'cancele o lembrete 2' ou um trecho do texto."
     itens = memoria.lembretes_pendentes()
     if not itens:
         return "Nenhum lembrete pendente."
+    try:
+        import palco
+        palco.mostrar_painel({
+            "titulo": "Lembretes Pendentes",
+            "subtitulo": f"{len(itens)} item(ns) agendado(s)",
+            "badge": "LEMBRETES",
+            "itens": [{"tempo": time.strftime('%d/%m %H:%M', time.localtime(d)), "titulo": str(t)} for d, t in itens[:12]],
+            "nota": "agenda local",
+        })
+    except Exception:
+        pass
     return "\n".join(f"{time.strftime('%d/%m %H:%M', time.localtime(d))}: {t}" for d, t in itens)
 
 
@@ -2255,6 +2559,17 @@ def listar_agenda():
     if not eventos:
         return "A agenda esta vazia."
     linhas = [f"{e['numero']}) {e['hora_local']} — {e['texto']}" for e in eventos]
+    try:
+        import palco
+        palco.mostrar_painel({
+            "titulo": "Agenda Local",
+            "subtitulo": f"{len(eventos)} compromisso(s) ativo(s)",
+            "badge": "AGENDA",
+            "itens": [{"tempo": str(e.get("hora_local") or ""), "titulo": str(e.get("texto") or ""), "tag": f"#{e['numero']}"} for e in eventos[:12]],
+            "nota": "compromissos locais",
+        })
+    except Exception:
+        pass
     return "Agenda:\n" + "\n".join(linhas) + \
            "\nPara cancelar: diga 'cancele o evento 2' ou um trecho do texto."
 
@@ -2332,7 +2647,34 @@ def agendar_fluxo(fluxo: str, quando: str, repetir: str = ""):
 @ferramenta("Monta e fala o briefing matinal agora (clima, noticias, agenda e lembretes).")
 def briefing_matinal():
     import briefing
-    return briefing.compor()
+    texto = briefing.compor()
+    try:
+        import palco
+        secoes = []
+        bloco_atual = ""
+        itens_briefing = []
+        for linha in str(texto or "").splitlines():
+            limpa = linha.strip()
+            if not limpa:
+                continue
+            if limpa.endswith(":") and len(limpa) <= 32:
+                bloco_atual = limpa[:-1]
+                continue
+            itens_briefing.append({
+                "tag": bloco_atual or "Resumo",
+                "titulo": limpa.lstrip("-• "),
+            })
+        if itens_briefing:
+            palco.mostrar_painel({
+                "titulo": "Briefing Matinal",
+                "subtitulo": datetime.datetime.now().strftime("%d/%m/%Y · %H:%M"),
+                "badge": "BRIEFING",
+                "itens": itens_briefing[:12],
+                "nota": "clima, notícias, agenda e lembretes",
+            })
+    except Exception:
+        pass
+    return texto
 
 
 # ---------- visão: webcam, detecção de objetos e gestos ----------
@@ -2493,8 +2835,13 @@ def _cls_palco(tipo="auto", alvo="", titulo="", **_):
     """Modo palco não precisa de confirmação; mantém apenas bloqueio a caminhos protegidos e alvo vazio."""
     tipo = str(tipo or "auto").strip().lower()
     alvo = str(alvo or "").strip()
-    if tipo in {"fechar", "fechar_palco", "limpar", "texto", "noticias", "noticia"}:
-        return Classificacao(BAIXO, f"palco.{tipo if tipo in {'noticias', 'noticia'} else 'texto'}", True,
+    if tipo in {"fechar", "fechar_palco", "limpar", "texto", "noticias", "noticia", "clima", "painel", "grafico", "dashboard"}:
+        op_tipo = "noticias" if tipo in {"noticias", "noticia"} else (
+            "clima" if tipo == "clima" else (
+                "painel" if tipo in {"painel", "grafico", "dashboard"} else "texto"
+            )
+        )
+        return Classificacao(BAIXO, f"palco.{op_tipo}", True,
                              resumo="preencher ou fechar o palco da interface")
     if not alvo:
         return Classificacao(BAIXO, "palco.local", False, negar="missing_target")
@@ -2513,14 +2860,13 @@ def _cls_palco(tipo="auto", alvo="", titulo="", **_):
 
 
 @ferramenta("Mostra algo no palco da interface do ULTRON: vídeo (YouTube, Vimeo ou arquivo), "
-            "imagem, PDF, site, notícias ou texto. Use quando o usuário pedir para ver, abrir aqui ou "
-            "colocar na tela. Se o alvo for uma pasta, mostro o arquivo mais recente do tipo "
-            "pedido dentro dela. Use o caminho exatamente como o usuário passou: não converta "
-            "para file:/// e não use abrir_programa para mostrar no palco. Para fechar o palco, "
-            "use tipo='fechar'.",
+            "imagem, PDF, site, notícias, clima, painel/gráfico (KPIs, barras, curvas SVG e listas) ou texto. "
+            "Use de forma proativa sempre que um gráfico, comparativo ou cartão visual enriquecer a resposta "
+            "(como rankings, cronogramas, métricas, receitas ou tabelas), além de quando o usuário pedir para ver "
+            "algo na tela. Para fechar o palco, use tipo='fechar'.",
             risco=BAIXO,
-            params={"tipo": "video, imagem, pdf, site, texto, noticias ou fechar",
-                    "alvo": "URL, caminho do arquivo ou da pasta, JSON de notícias ou o próprio texto",
+            params={"tipo": "video, imagem, pdf, site, texto, noticias, clima, painel ou fechar",
+                    "alvo": "URL, caminho do arquivo/pasta, JSON estruturado de painel/gráfico ({metricas, grafico, itens}), JSON de notícias ou o próprio texto",
                     "titulo": "opcional: título mostrado no palco"},
             classificar=_cls_palco)
 def mostrar_na_interface(tipo: str = "auto", alvo: str = "", titulo: str = ""):

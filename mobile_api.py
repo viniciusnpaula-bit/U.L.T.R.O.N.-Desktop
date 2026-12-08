@@ -294,6 +294,26 @@ class _MobileServer(ThreadingHTTPServer):
         super().shutdown()
 
 
+def detectar_conflito_porta_loopback(port: int, bind_host: str = "0.0.0.0") -> dict | None:
+    """Detecta se outro processo já escuta em 127.0.0.1:<port> quando o bind será wildcard."""
+    if port <= 0 or bind_host not in {"0.0.0.0", "::"}:
+        return None
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+            pass
+    except OSError:
+        return None
+    return {
+        "port": port,
+        "loopback_occupied": True,
+        "env_override": "ULTRON_MOBILE_PORT",
+        "message": (
+            f"Outro processo já ocupa 127.0.0.1:{port}; tráfego LAN continua ativo, "
+            "mas chamadas loopback podem colidir. Configure ULTRON_MOBILE_PORT para usar outra porta."
+        ),
+    }
+
+
 def _validate_bind_host(bind_host: str, allow_non_private: bool) -> str:
     """Garante que a ponte Mobile nunca exponha bind em IP/domínio público sem proteção."""
     limpo = str(bind_host or "").strip() or "0.0.0.0"
@@ -328,6 +348,10 @@ def create_mobile_server(
         config.MOBILE_ALLOW_NON_PRIVATE if allow_non_private is None else allow_non_private
     )
     bind_host = _validate_bind_host(bind_host, permitir_externo)
+    port_conflict = detectar_conflito_porta_loopback(bind_port, bind_host) if bind_port > 0 else None
+    if port_conflict:
+        seguranca.log.warning("Conflito na porta loopback 127.0.0.1:%d ao subir ponte Mobile.", bind_port)
+        seguranca.log_seg("mobile", "network", seguranca.MEDIO, "WARN", "loopback_port_conflict", {"port": bind_port})
     relogio = now_fn or time.time
     pairing = pairing_module or mobile_pairing
     active_dispatcher = dispatcher or MobileCommandDispatcher(runtime=runtime)
@@ -1194,6 +1218,13 @@ def create_mobile_server(
                             runtime._events.put({"type": "mobile_island_push", "device_id": h_device, **limpo})
                         except Exception:
                             pass
+                    if runtime is not None:
+                        pub_notice = getattr(runtime, "publish_mobile_notice", None)
+                        if callable(pub_notice):
+                            try:
+                                pub_notice(h_device, limpo)
+                            except Exception:
+                                pass
                     _send_envelope(
                         "mobile_island_push",
                         {"delivered": True, "suppressedByDiscreetMode": False},
@@ -1342,6 +1373,7 @@ def create_mobile_server(
 
     server = _MobileServer((bind_host, bind_port), Handler)
     server.mobile_bridge = active_bridge
+    server.port_conflict = port_conflict
     actual_host, actual_port = server.server_address[:2]
     display_host = (mobile_pairing.descobrir_ip_lan() or actual_host) if actual_host in ("0.0.0.0", "::") else actual_host
     return server, f"http://{display_host}:{actual_port}"

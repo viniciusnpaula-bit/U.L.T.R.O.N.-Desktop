@@ -38,6 +38,9 @@ class DesktopAutostartTests(unittest.TestCase):
             self.assertFalse(desktop_autostart.is_installed(tmp))
 
     def test_api_autostart_post_valid_and_invalid_payloads(self):
+        import sessao
+        sessao.desbloquear("pin")
+        self.addCleanup(sessao.bloquear)
         runtime = _FakeRuntime()
         token = "t" * 32
         server, base_url = desktop_api.create_server(runtime, token, port=0)
@@ -76,14 +79,54 @@ class DesktopAutostartTests(unittest.TestCase):
     def test_runtime_set_autostart_uses_desktop_autostart(self):
         from desktop_runtime import DesktopRuntime
 
-        rt = DesktopRuntime.__new__(DesktopRuntime)
-        rt._log_seg = lambda *args, **kwargs: None
+        rt_sem_canal = DesktopRuntime.__new__(DesktopRuntime)
+        rt_sem_canal._log_seg = lambda *args, **kwargs: None
+
+        with patch.object(desktop_autostart, "install") as mock_install, \
+                patch.object(desktop_autostart, "remove") as mock_remove:
+            with self.assertRaises(PermissionError):
+                rt_sem_canal.set_autostart(True)
+            self.assertEqual(mock_install.call_count, 0)
+            self.assertEqual(mock_remove.call_count, 0)
+
+        rt = DesktopRuntime(start_voice=False)
+        parar = threading.Event()
+
+        def responder(aprovado: bool):
+            while not parar.is_set():
+                for ev in rt.poll_events():
+                    if ev.get("type") == "confirmation_request":
+                        rt.answer_confirmation(
+                            ev["request_id"],
+                            aprovado,
+                            operation_digest=ev.get("operation_digest"),
+                        )
+                        return
+                parar.wait(0.01)
+
+        with patch.object(desktop_autostart, "install") as mock_install, \
+                patch.object(desktop_autostart, "remove") as mock_remove, \
+                patch.object(desktop_autostart, "is_installed", return_value=False):
+            t_deny = threading.Thread(target=responder, args=(False,), daemon=True)
+            t_deny.start()
+            with self.assertRaises(PermissionError):
+                rt.set_autostart(True)
+            t_deny.join(timeout=2)
+            self.assertEqual(mock_install.call_count, 0)
 
         with patch.object(desktop_autostart, "install") as mock_install, \
                 patch.object(desktop_autostart, "remove") as mock_remove, \
                 patch.object(desktop_autostart, "is_installed", side_effect=[True, False]):
+            t1 = threading.Thread(target=responder, args=(True,), daemon=True)
+            t1.start()
             res_on = rt.set_autostart(True)
+            t1.join(timeout=2)
+
+            t2 = threading.Thread(target=responder, args=(True,), daemon=True)
+            t2.start()
             res_off = rt.set_autostart(False)
+            t2.join(timeout=2)
+        parar.set()
 
         self.assertEqual(res_on, {"autostart_installed": True})
         self.assertEqual(res_off, {"autostart_installed": False})

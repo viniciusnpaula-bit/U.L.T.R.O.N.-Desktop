@@ -4,24 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>U.L.T.R.O.N. Segundo Plano</title>
+<title>Assistente em Segundo Plano</title>
 <link rel="stylesheet" href="mini-hud.css">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 </head>
 <body data-style="island" data-pos="top-center">
 <!-- ── Estilo 1: Dynamic Island (Notch) ──────────────────────────────────── -->
-<div class="island" id="island" data-expanded="false" data-mode="auto" data-state="idle">
+<div class="island-stack" id="islandStack">
+<div class="island" id="island" data-expanded="false" data-mode="auto" data-state="idle" data-tab="ask" data-shelf="false" data-keep-awake="false" data-media="none" data-has-timer="false" data-lyrics="closed">
   <header class="island-bar" id="islandBar">
-    <div class="island-brand" id="islandToggleArea" role="button" tabindex="0" aria-label="Expandir ou recolher Dynamic Island">
+    <div class="island-brand" id="islandToggleArea" role="button" tabindex="0" aria-label="Expandir ou recolher ilha">
       <div class="island-orb"><canvas id="hudOrb" aria-hidden="true"></canvas></div>
       <div class="island-ident">
         <b id="hudTitle">U.L.T.R.O.N.</b>
         <span class="island-pill-state" id="hudStateBadge">ouvindo</span>
       </div>
+      <div class="island-pill-media" id="islandPillMedia" hidden>
+        <span class="island-pill-cover-wrap">
+          <img class="island-pill-cover" id="islandPillCover" alt="" hidden>
+          <span class="island-pill-cover-fallback" id="islandPillCoverFallback" aria-hidden="true"></span>
+        </span>
+        <span class="island-pill-track" id="islandPillTrack"></span>
+      </div>
     </div>
 
     <div class="island-waves" id="islandWaves" aria-hidden="true">
-      <i></i><i></i><i></i><i></i>
+      <i></i><i></i><i></i><i></i><i></i>
+    </div>
+
+    <div class="island-timer-pill tabular-nums" id="islandTimerPill" hidden title="Próximo timer ou lembrete">
+      <span class="island-timer-icon" id="islandTimerIcon" aria-hidden="true"></span>
+      <span id="islandTimerText">00:00</span>
     </div>
 
     <div class="island-telemetry" id="islandTelemetry">
@@ -30,6 +43,7 @@
     </div>
 
     <div class="island-head-actions">
+      <button type="button" class="island-icon-btn island-keepawake-btn" id="islandKeepAwakeBtn" aria-pressed="false" title="Manter tela acordada (Keep-Awake)"></button>
       <button type="button" class="island-icon-btn" id="islandMicQuick" data-hud-action="mic" aria-pressed="false" title="Mutar ou retomar microfone">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/><path class="mic-slash" d="M4 4l16 16"/></svg>
       </button>
@@ -43,28 +57,125 @@
   </header>
 
   <div class="island-expanded" id="islandExpanded">
-    <div class="island-context" id="islandContext">
-      <span class="ctx-tag" id="ctxTag">VOZ</span>
-      <span class="ctx-text" id="ctxText">Aguardando comando por voz</span>
-      <span class="ctx-dot" id="hudDot"></span>
-    </div>
+    <nav class="island-tabs" role="tablist" aria-label="Modos da ilha">
+      <button type="button" role="tab" class="island-tab" id="islandTabBtnAsk" data-island-tab="ask" aria-selected="true">
+        <span class="island-tab-icon" id="islandTabIconAsk" aria-hidden="true"></span>
+        <span>Ask</span>
+      </button>
+      <button type="button" role="tab" class="island-tab" id="islandTabBtnMedia" data-island-tab="media" aria-selected="false">
+        <span class="island-tab-icon" id="islandTabIconMedia" aria-hidden="true"></span>
+        <span>Mídia</span>
+      </button>
+      <button type="button" role="tab" class="island-tab" id="islandTabBtnMixer" data-island-tab="mixer" aria-selected="false">
+        <span class="island-tab-icon" id="islandTabIconMixer" aria-hidden="true"></span>
+        <span>Mixer</span>
+      </button>
+      <span class="island-route-badge" id="islandRouteBadge" hidden>LOCAL // FAST-PATH</span>
+    </nav>
 
-    <p class="island-response" id="hudResponse">Pronto em segundo plano.</p>
+    <!-- Aba 1: Ask-Chat Inline -->
+    <section class="island-panel" id="islandPanelAsk" data-panel="ask" role="tabpanel" aria-labelledby="islandTabBtnAsk">
+      <div class="island-context" id="islandContext">
+        <span class="ctx-tag" id="ctxTag">VOZ</span>
+        <span class="ctx-text" id="ctxText">Aguardando comando por voz</span>
+        <span class="ctx-dot" id="hudDot"></span>
+      </div>
 
-    <form class="island-form" id="islandForm" autocomplete="off">
-      <input id="islandInput" type="text" maxlength="500" spellcheck="false" placeholder="Comando rápido...">
-      <button type="submit" id="islandSend" title="Enviar comando">↵</button>
-    </form>
+      <div class="island-response-wrap" id="islandResponseWrap" data-streaming="false">
+        <p class="island-response" id="hudResponse">Pronto em segundo plano.</p>
+      </div>
 
-    <footer class="island-actions">
-      <button type="button" id="actMic" data-hud-action="mic" title="Mutar / retomar microfone"><span>Mic</span></button>
-      <button type="button" data-hud-action="media" title="Play / Pause mídia"><span>Mídia</span></button>
-      <button type="button" data-hud-action="vol_down" title="Diminuir volume"><span>Vol −</span></button>
-      <button type="button" data-hud-action="vol_up" title="Aumentar volume"><span>Vol +</span></button>
-      <button type="button" data-hud-action="game" title="Ativar Modo Jogo"><span>Jogo</span></button>
-      <button type="button" class="act-danger" data-hud-action="stop" title="Parada de emergência"><span>Parar</span></button>
-    </footer>
+      <form class="island-form" id="islandForm" autocomplete="off">
+        <input id="islandInput" type="text" maxlength="500" spellcheck="false" placeholder="Comando rápido...">
+        <button type="submit" id="islandSend" title="Enviar comando" aria-label="Enviar comando"></button>
+      </form>
+
+      <footer class="island-actions">
+        <button type="button" id="actMic" data-hud-action="mic" title="Mutar / retomar microfone"><span>Mic</span></button>
+        <button type="button" data-hud-action="media" title="Play / Pause mídia"><span>Mídia</span></button>
+        <button type="button" data-hud-action="vol_down" title="Diminuir volume"><span>Vol -</span></button>
+        <button type="button" data-hud-action="vol_up" title="Aumentar volume"><span>Vol +</span></button>
+        <button type="button" data-hud-action="game" title="Ativar Modo Jogo"><span>Jogo</span></button>
+        <button type="button" class="act-danger" data-hud-action="stop" title="Parada de emergência"><span>Parar</span></button>
+      </footer>
+    </section>
+
+    <!-- Aba 2: Mídia Viva + Micro-Espectro + Letras LRCLIB -->
+    <section class="island-panel" id="islandPanelMedia" data-panel="media" role="tabpanel" aria-labelledby="islandTabBtnMedia" hidden>
+      <div class="island-media-row">
+        <div class="island-media-cover-wrap">
+          <img class="island-media-cover" id="islandMediaCover" alt="Capa da faixa" hidden>
+          <span class="island-media-cover-fallback" id="islandMediaFallback" aria-hidden="true"></span>
+        </div>
+        <div class="island-media-meta">
+          <b class="island-media-title" id="islandMediaTitle">Nenhuma mídia ativa</b>
+          <span class="island-media-artist" id="islandMediaArtist">Reproduza algo no Spotify ou navegador</span>
+        </div>
+        <canvas class="island-spectrum" id="islandSpectrum" width="88" height="30" aria-hidden="true"></canvas>
+      </div>
+
+      <div class="island-media-controls">
+        <div class="island-media-transport">
+          <button type="button" class="island-media-btn" id="islandMediaPrev" title="Faixa anterior" aria-label="Faixa anterior"></button>
+          <button type="button" class="island-media-btn primary" id="islandMediaPlay" title="Tocar ou pausar" aria-label="Tocar ou pausar"></button>
+          <button type="button" class="island-media-btn" id="islandMediaNext" title="Próxima faixa" aria-label="Próxima faixa"></button>
+        </div>
+        <button type="button" class="island-lyrics-btn" id="islandLyricsToggle" aria-expanded="false" aria-controls="islandLyricsPanel" title="Exibir ou ocultar letra">
+          <span id="islandLyricsIcon" aria-hidden="true"></span>
+          <span>Letra</span>
+        </button>
+      </div>
+
+      <div class="island-lyrics-panel" id="islandLyricsPanel" hidden>
+        <div class="island-lyrics-content" id="islandLyricsContent"></div>
+      </div>
+    </section>
+
+    <!-- Aba 3: Mixer Rápido WASAPI -->
+    <section class="island-panel" id="islandPanelMixer" data-panel="mixer" role="tabpanel" aria-labelledby="islandTabBtnMixer" hidden>
+      <div class="island-mixer-row island-mixer-master">
+        <button type="button" class="island-icon-btn" id="mixerMasterMute" aria-pressed="false" title="Mutar ou ativar áudio mestre"></button>
+        <span class="island-mixer-name">Mestre</span>
+        <input type="range" class="island-slider" id="mixerMasterSlider" min="0" max="100" value="50" aria-label="Volume mestre">
+        <span class="island-mixer-pct" id="mixerMasterPct">50%</span>
+      </div>
+
+      <div class="island-mixer-row island-mixer-mic">
+        <button type="button" class="island-mixer-mic-btn" id="mixerMicToggle" aria-pressed="false">
+          <span id="mixerMicIcon" aria-hidden="true"></span>
+          <span id="mixerMicLabel">Microfone ativo</span>
+        </button>
+      </div>
+
+      <div class="island-mixer-apps" id="islandMixerApps" aria-label="Volumes por aplicativo"></div>
+    </section>
   </div>
+
+  <div class="island-shelf" id="islandShelf" hidden aria-label="Soltar arquivos na Shelf da Ilha">
+    <div class="island-shelf-head">
+      <span class="island-shelf-eyebrow">SHELF DA ILHA · SOLTE EM UMA ZONA</span>
+      <button type="button" class="island-icon-btn" id="islandShelfClose" title="Cancelar arraste"></button>
+    </div>
+    <div class="island-shelf-zones">
+      <button type="button" class="island-shelf-zone" data-shelf-action="analyze">
+        <span class="island-shelf-icon" id="shelfIconAnalyze" aria-hidden="true"></span>
+        <b id="shelfAnalyzeLabel">Analisar</b>
+        <span>Enviar ao perfil ativo</span>
+      </button>
+      <button type="button" class="island-shelf-zone" data-shelf-action="obsidian">
+        <span class="island-shelf-icon" id="shelfIconObsidian" aria-hidden="true"></span>
+        <b>Salvar no Cofre</b>
+        <span>Gravar nota no Obsidian</span>
+      </button>
+      <button type="button" class="island-shelf-zone" data-shelf-action="mobile">
+        <span class="island-shelf-icon" id="shelfIconMobile" aria-hidden="true"></span>
+        <b>Galaxy A34</b>
+        <span>Enviar nota pela ponte</span>
+      </button>
+    </div>
+  </div>
+</div>
+<div class="island-notices" id="islandNotices" aria-live="polite" hidden></div>
 </div>
 
 <!-- ── Estilo 2: Núcleo Solto (Orbe 3D 96px + Projeção Holográfica) ─────── -->
@@ -111,13 +222,13 @@
 
     <form class="island-form" id="coreForm" autocomplete="off">
       <input id="coreInput" type="text" maxlength="500" spellcheck="false" placeholder="Digite um comando...">
-      <button type="submit" id="coreSend" title="Enviar comando">↵</button>
+      <button type="submit" id="coreSend" title="Enviar comando" aria-label="Enviar comando"></button>
     </form>
 
     <footer class="island-actions">
       <button type="button" id="coreActMic" data-hud-action="mic" title="Mutar / retomar microfone"><span>Mic</span></button>
       <button type="button" data-hud-action="media" title="Play / Pause mídia"><span>Mídia</span></button>
-      <button type="button" data-hud-action="vol_down" title="Diminuir volume"><span>Vol −</span></button>
+      <button type="button" data-hud-action="vol_down" title="Diminuir volume"><span>Vol -</span></button>
       <button type="button" data-hud-action="vol_up" title="Aumentar volume"><span>Vol +</span></button>
       <button type="button" data-hud-action="game" title="Ativar Modo Jogo"><span>Jogo</span></button>
       <button type="button" class="act-danger" data-hud-action="stop" title="Parada de emergência"><span>Parar</span></button>

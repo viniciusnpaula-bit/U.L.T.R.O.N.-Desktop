@@ -646,6 +646,9 @@ class MobileApiTests(unittest.TestCase):
             th.join(timeout=2)
 
     def test_rotas_pareamento_na_api_loopback_desktop(self):
+        import sessao
+        sessao.desbloquear("pin")
+        self.addCleanup(sessao.bloquear)
         token = secrets.token_urlsafe(32)
         desk_srv, desk_url = desktop_api.create_server(self.runtime, token, port=0)
         desk_thread = threading.Thread(target=desk_srv.serve_forever, daemon=True)
@@ -681,12 +684,54 @@ class MobileApiTests(unittest.TestCase):
         from desktop_runtime import DesktopRuntime
 
         rt = DesktopRuntime(start_voice=False)
-        with patch.object(config, "MOBILE_ENABLED", True), patch.object(config, "MOBILE_PORT", 0):
+        parar = threading.Event()
+        self.addCleanup(parar.set)
+
+        def responder(aprovado: bool):
+            while not parar.is_set():
+                for ev in rt.poll_events():
+                    if ev.get("type") == "confirmation_request":
+                        rt.answer_confirmation(
+                            ev["request_id"],
+                            aprovado,
+                            operation_digest=ev.get("operation_digest"),
+                        )
+                        return
+                parar.wait(0.01)
+
+        with patch.object(config, "MOBILE_ENABLED", True), \
+             patch.object(config, "MOBILE_PORT", 0), \
+             patch.object(mobile_pairing, "garantir_firewall_windows", return_value={"configured": True, "port": 8765}) as m_fw:
+            # GET QR sem pareamento é 100% somente-leitura: não cria segredo, não sobe servidor e não chama firewall
+            qr_vazio = rt.mobile_pairing_qr()
+            self.assertFalse(qr_vazio["configured"])
+            self.assertFalse(qr_vazio["paired"])
+            self.assertFalse(qr_vazio["mobile_server_running"])
+            self.assertFalse(mobile_pairing.tem_pareamento_ativo())
+            self.assertEqual(m_fw.call_count, 0)
+
+            # Negar rotação bloqueia criação de pareamento sem efeitos colaterais
+            t_neg = threading.Thread(target=responder, args=(False,), daemon=True)
+            t_neg.start()
+            with self.assertRaises(PermissionError):
+                rt.mobile_pairing_rotate(device_id="galaxy-a34")
+            t_neg.join(timeout=2)
+            self.assertFalse(mobile_pairing.tem_pareamento_ativo())
+            self.assertEqual(m_fw.call_count, 0)
+
+            # Aprovar rotação cria credencial e sobe servidor sem chamar netsh
+            t_ok = threading.Thread(target=responder, args=(True,), daemon=True)
+            t_ok.start()
             rot = rt.mobile_pairing_rotate(device_id="galaxy-a34")
+            t_ok.join(timeout=2)
             self.assertTrue(rot["mobile_server_running"])
             self.assertTrue(rot["pairing_uri"].startswith("ultron://pair?"))
             self.assertTrue(rot["qr_data_uri"].startswith("data:image/svg+xml;base64,"))
+            self.assertEqual(m_fw.call_count, 0)
+
             qr_reaberto = rt.mobile_pairing_qr()
+            self.assertTrue(qr_reaberto["configured"])
+            self.assertTrue(qr_reaberto["paired"])
             self.assertFalse(qr_reaberto["rotated"])
             self.assertEqual(qr_reaberto["shared_secret"], rot["shared_secret"])
             st = rt.mobile_pairing_status()
@@ -694,7 +739,33 @@ class MobileApiTests(unittest.TestCase):
             self.assertTrue(st["configured"])
             self.assertIn("connection", st)
 
+            # Firewall tem operação explícita ALTO própria
+            t_fw_neg = threading.Thread(target=responder, args=(False,), daemon=True)
+            t_fw_neg.start()
+            with self.assertRaises(PermissionError):
+                rt.mobile_firewall_configurar()
+            t_fw_neg.join(timeout=2)
+            self.assertEqual(m_fw.call_count, 0)
+
+            t_fw_ok = threading.Thread(target=responder, args=(True,), daemon=True)
+            t_fw_ok.start()
+            fw_res = rt.mobile_firewall_configurar()
+            t_fw_ok.join(timeout=2)
+            self.assertTrue(fw_res["ok"])
+            self.assertEqual(m_fw.call_count, 1)
+
+            # Revogação também exige confirmação ALTO
+            t_rev_neg = threading.Thread(target=responder, args=(False,), daemon=True)
+            t_rev_neg.start()
+            with self.assertRaises(PermissionError):
+                rt.mobile_pairing_revoke()
+            t_rev_neg.join(timeout=2)
+            self.assertTrue(mobile_pairing.tem_pareamento_ativo())
+
+            t_rev_ok = threading.Thread(target=responder, args=(True,), daemon=True)
+            t_rev_ok.start()
             rev = rt.mobile_pairing_revoke()
+            t_rev_ok.join(timeout=2)
             self.assertFalse(rev["configured"])
             self.assertFalse(rev["mobile_server_running"])
             rt.stop_mobile_server()

@@ -35,6 +35,67 @@ import teclado
 
 WAKE = re.compile(r"(?:\b(?:ei|hey|oi|ouça|e aí)\b[\s,]*)?\b(ultr[oa]n|ultrom|ultra on|altron)\b[\s,.!?]*")
 
+_RE_FIM_PERGUNTA = re.compile(
+    r"(?:\?\s*[\"”')\]]*$|\b(?:qual\s+(?:voc[eê]\s+prefere|op[cç][aã]o\s+prefere|deles|delas)|"
+    r"o\s+que\s+(?:voc[eê]\s+)?(?:acha|prefere|decide)|"
+    r"quer\s+que\s+eu|deseja\s+que\s+eu|posso\s+(?:prosseguir|continuar|fazer)|"
+    r"me\s+(?:diga|confirme)|pode\s+ser)\b[^.!]*$)",
+    re.IGNORECASE,
+)
+
+_trava_janela = threading.Lock()
+_janela_ate = 0.0
+_aguardando_resposta = False
+
+
+def resposta_espera_continuacao(texto: str | None) -> bool:
+    """True quando a resposta do assistente devolve uma pergunta ou pedido de escolha."""
+    bruto = str(texto or "").strip()
+    if not bruto:
+        return False
+    if "?" in bruto:
+        return True
+    return bool(_RE_FIM_PERGUNTA.search(bruto))
+
+
+def estender_janela_seguimento(resposta: str | None = None, *, duracao: float | None = None) -> float:
+    """Estende a janela sem palavra de ativação (45s para perguntas, 15s para falas normais)."""
+    global _janela_ate, _aguardando_resposta
+    eh_pergunta = resposta_espera_continuacao(resposta)
+    if duracao is None:
+        base = float(getattr(config, "JANELA_PERGUNTA", 45.0) or 45.0) if eh_pergunta else float(
+            getattr(config, "JANELA_SEGUIMENTO", 15.0) or 15.0
+        )
+    else:
+        base = max(0.0, float(duracao))
+    agora = time.time()
+    novo_ate = agora + max(0.0, base)
+    with _trava_janela:
+        _janela_ate = max(_janela_ate, novo_ate)
+        _aguardando_resposta = bool(eh_pergunta and base > 0)
+        return _janela_ate
+
+
+def janela_seguimento_restante() -> float:
+    """Segundos restantes da janela ativa sem palavra de ativação."""
+    with _trava_janela:
+        restante = _janela_ate - time.time()
+        return restante if restante > 0 else 0.0
+
+
+def aguardando_resposta_ativa() -> bool:
+    """True enquanto há uma pergunta do assistente aguardando resposta direta."""
+    with _trava_janela:
+        return bool(_aguardando_resposta and (_janela_ate - time.time()) > 0)
+
+
+def limpar_janela_seguimento() -> None:
+    """Zera a janela de seguimento e o estado de pergunta pendente."""
+    global _janela_ate, _aguardando_resposta
+    with _trava_janela:
+        _janela_ate = 0.0
+        _aguardando_resposta = False
+
 
 def _detectar_correcao_pessoal(texto: str) -> tuple[str | None, str] | None:
     """Detecta 'não, eu disse X' (ou variantes) e devolve (ouvido_errado, dito_certo).
@@ -374,7 +435,7 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
         voz.falar(resposta)
 
     def loop():
-        calibrado, falhas, janela, device_generation = False, 0, 0.0, -1   # janela: JANELA_SEGUIMENTO sem precisar do nome após uma resposta
+        calibrado, falhas, device_generation = False, 0, -1   # janela de seguimento compartilhada em módulo
         pausado_reportado = False
         erro_audio = None
         ultimo_texto_usuario = None   # último reconhecimento do usuário (para correções pessoais)
@@ -465,15 +526,16 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
                     texto = ouvido.escutar_manual()
                     if texto:
                         texto = fala.normalizar_despertar(texto)
+                        resposta_manual = ""
                         try:
                             publicar_conversa("user", texto)
                             publicar_estado("processando")
-                            resposta = responder_com_voz(texto, confirmar_voz, "voz")
-                            publicar_conversa("assistant", resposta)
+                            resposta_manual = responder_com_voz(texto, confirmar_voz, "voz")
+                            publicar_conversa("assistant", resposta_manual)
                         except Exception as e:
                             seguranca.log.error(f"Erro ao responder: {e}")
                         publicar_estado("ouvindo")
-                        janela = time.time() + getattr(config, "JANELA_SEGUIMENTO", 15.0)
+                        estender_janela_seguimento(resposta_manual)
                     continue
                 if erro_audio is None:
                     publicar_estado("ouvindo")
@@ -482,12 +544,21 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
                         ouvido.recalibrar_se_necessario()
                     except Exception:
                         pass
-                exigir_wake = time.time() >= janela
+                restante_janela = janela_seguimento_restante()
+                em_janela = restante_janela > 0
+                exigir_wake = not em_janela
                 if hasattr(ouvido, "escutar_detalhado"):
                     try:
-                        detalhe = ouvido.escutar_detalhado(exigir_wake=exigir_wake)
+                        if em_janela:
+                            ouvido_espera = max(4.0, min(restante_janela, 45.0))
+                            detalhe = ouvido.escutar_detalhado(espera=ouvido_espera, exigir_wake=False)
+                        else:
+                            detalhe = ouvido.escutar_detalhado(exigir_wake=exigir_wake)
                     except TypeError:
-                        detalhe = ouvido.escutar_detalhado()
+                        try:
+                            detalhe = ouvido.escutar_detalhado(exigir_wake=exigir_wake)
+                        except TypeError:
+                            detalhe = ouvido.escutar_detalhado()
                 else:
                     detalhe = {"texto": ouvido.escutar(), "alternativas": [], "erro": None}
                 texto = detalhe.get("texto")
@@ -532,7 +603,7 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
                 else:
                     voz.falar("Não tenho o que corrigir ainda. Diga o comando primeiro.", eco=0.2)
                 ultimo_texto_usuario = texto
-                janela = time.time() + getattr(config, "JANELA_SEGUIMENTO", 15.0)
+                estender_janela_seguimento()
                 continue
             ultimo_texto_usuario = texto
             m = fala.regex_wake().search(texto.lower())
@@ -546,7 +617,7 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
                         cmd = ouvido.escutar(espera=8)
                     if not cmd:
                         continue
-            elif detalhe.get("wake_detectado") or time.time() < janela:
+            elif detalhe.get("wake_detectado") or em_janela or janela_seguimento_restante() > 0:
                 cmd = texto
             else:
                 continue
@@ -565,20 +636,21 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
                 publicado_usuario = True
                 if not converter_confirmacao(cmd, incerteza):
                     publicar_conversa("assistant", "Deixei de executar porque a fala estava ambígua.")
-                    janela = time.time() + getattr(config, "JANELA_SEGUIMENTO", 15.0)
+                    estender_janela_seguimento()
                     continue
+            resposta_turno = ""
             try:
                 if not publicado_usuario:
                     publicar_conversa("user", cmd)
                 publicar_estado("processando")
                 t_ia = time.perf_counter()
-                resposta = responder_com_voz(cmd, confirmar_voz, "voz")
+                resposta_turno = responder_com_voz(cmd, confirmar_voz, "voz")
                 seguranca.log.info(f"[tempo] IA {time.perf_counter() - t_ia:.1f}s")
-                publicar_conversa("assistant", resposta)
+                publicar_conversa("assistant", resposta_turno)
             except Exception as e:
                 seguranca.log.error(f"Erro ao responder: {e}")
             publicar_estado("ouvindo")
-            janela = time.time() + getattr(config, 'JANELA_SEGUIMENTO', 15.0)
+            estender_janela_seguimento(resposta_turno)
         publicar_estado("encerrado")
 
     _gancho_parada = voz.parar_fala
@@ -616,9 +688,9 @@ def modo_voz(bandeja=False, entrada_teclado=True, stop_event=None,
             seguranca.log.error(f"Bandeja indisponível ({e}); rodando sem ícone.")
             while stop_event is None or not stop_event.is_set():
                 if stop_event is not None:
-                    stop_event.wait(3600)
+                    stop_event.wait(1.0)
                 else:
-                    time.sleep(3600)
+                    time.sleep(1.0)
     finally:
         if hasattr(ouvido, "parar_afe"):
             try:
@@ -645,6 +717,64 @@ def rodar_testes():
                             *[arg for arg in sys.argv[1:] if not arg.startswith("--testar")]])
 
 
+def _instalar_crash_hook() -> None:
+    import logging
+    import traceback
+
+    def _gravar_crash(origem: str, exc_type, exc_value, exc_tb) -> None:
+        if exc_type is KeyboardInterrupt:
+            return
+        try:
+            pasta = getattr(config, "DIR_LOGS", config.BASE / "logs")
+            pasta.mkdir(parents=True, exist_ok=True)
+            texto = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            redigido = seguranca.redigir(texto)
+            with (pasta / "crash.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"\n[{origem} {time.strftime('%Y-%m-%d %H:%M:%S')}]\n{redigido}\n")
+        except Exception:
+            pass
+
+    sys.excepthook = lambda t, v, tb: (_gravar_crash("main", t, v, tb), sys.__excepthook__(t, v, tb))
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = lambda args: _gravar_crash(
+            f"thread:{getattr(args.thread, 'name', 'unknown')}",
+            args.exc_type,
+            args.exc_value,
+            args.exc_traceback,
+        )
+
+
+def _encerramento_limpo(_vig_disco=None) -> None:
+    import logging
+    if _vig_disco is not None:
+        try:
+            _vig_disco.parar()
+        except Exception:
+            pass
+    for mod_nome, fn_nome in (
+        ("telegram_bot", "parar"),
+        ("midia_windows", "parar_monitor"),
+        ("voz", "parar_fala"),
+    ):
+        try:
+            mod = sys.modules.get(mod_nome)
+            if mod is not None and hasattr(mod, fn_nome):
+                getattr(mod, fn_nome)()
+        except Exception:
+            pass
+    try:
+        import memoria
+        db = getattr(memoria, "_db", None)
+        if db is not None:
+            db.close()
+    except Exception:
+        pass
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     if "--testar" in sys.argv:
         sys.exit(rodar_testes())
@@ -654,16 +784,20 @@ if __name__ == "__main__":
     if "--remover-inicio" in sys.argv:
         remover_inicio()
         sys.exit(0)
+    _instalar_crash_hook()
     if not any(config.CHAVES.values()):
-        print("Nenhuma chave de API no arquivo .env. Rode ULTRON-Setup.exe ou edite o .env.")
-        sys.exit(1)
+        print("Modo de Diagnóstico: nenhuma chave de IA configurada. Comandos locais ativos.")
     somente_texto = "--texto" in sys.argv
     if not somente_texto and not instancia_unica():
         print("O Ultron já está rodando (veja o ícone perto do relógio).")
         sys.exit(0)
     preparar_windows()
     _curar_skills()
-    threading.Thread(target=loop_lembretes, daemon=True).start()
+    if not somente_texto and not _desbloquear_inicial():
+        sys.exit(1)
+    stop_core = threading.Event()
+    threading.Thread(target=loop_lembretes, kwargs={"stop_event": stop_core}, daemon=True).start()
+    _vig_disco = None
     try:
         import vigilancia_disco
         _vig_disco = vigilancia_disco.VigilanciaDisco()
@@ -678,8 +812,11 @@ if __name__ == "__main__":
         if somente_texto:
             modo_texto()
         else:
-            modo_voz(bandeja="--bandeja" in sys.argv)
+            modo_voz(bandeja="--bandeja" in sys.argv, stop_event=stop_core)
     except KeyboardInterrupt:
         pass
+    finally:
+        stop_core.set()
+        _encerramento_limpo(_vig_disco)
     print("Ultron encerrado.")
-    os._exit(0)
+    sys.exit(0)

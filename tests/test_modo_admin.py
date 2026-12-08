@@ -9,20 +9,18 @@ def test_eh_admin_returns_boolean():
     assert isinstance(res, bool)
 
 
-def test_modo_admin_ativo_requires_both_admin_and_unlocked_session():
+def test_modo_admin_ativo_always_disabled_under_p03():
     with patch("seguranca.eh_admin", return_value=True):
         sessao.bloquear()
         assert seguranca.modo_admin_ativo("desktop") is False
         sessao.desbloquear("pin")
-        assert seguranca.modo_admin_ativo("desktop") is True
-        assert seguranca.modo_admin_ativo("bloco1") is True
-        assert seguranca.modo_admin_ativo("bloco2") is True
+        assert seguranca.modo_admin_ativo("desktop") is False
+        assert seguranca.modo_admin_ativo("bloco1") is False
+        assert seguranca.modo_admin_ativo("bloco2") is False
         assert seguranca.modo_admin_ativo("telegram") is False
-        assert seguranca.modo_admin_ativo("desconhecida") is False
-        assert seguranca.modo_admin_ativo("teste") is False
 
 
-def test_autorizar_permits_local_admin_without_prompt():
+def test_autorizar_requires_confirmation_even_when_process_is_elevated():
     with patch("seguranca.eh_admin", return_value=True):
         sessao.desbloquear("pin")
         cls = seguranca.Classificacao(
@@ -30,11 +28,11 @@ def test_autorizar_permits_local_admin_without_prompt():
             operacao="arquivo.apagar",
             na_allowlist=False,
             negar="",
-            resumo="apagar arquivo de teste"
+            resumo="apagar arquivo de teste",
         )
         decisao, motivo = seguranca.autorizar(cls, ferramenta="apagar_arquivo", origem="desktop")
-        assert decisao == seguranca.ALLOW
-        assert motivo == "admin_operational_mode"
+        assert decisao == seguranca.CONFIRM
+        assert motivo == "high_risk_action"
 
 
 def test_autorizar_still_denies_protected_paths_even_in_admin():
@@ -45,7 +43,7 @@ def test_autorizar_still_denies_protected_paths_even_in_admin():
             operacao="arquivo.apagar",
             na_allowlist=False,
             negar="protected_path",
-            resumo="apagar arquivo protegido"
+            resumo="apagar arquivo protegido",
         )
         decisao, motivo = seguranca.autorizar(cls, ferramenta="apagar_arquivo", origem="desktop")
         assert decisao == seguranca.DENY

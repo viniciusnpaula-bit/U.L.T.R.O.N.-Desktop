@@ -397,13 +397,13 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.runtime.lock(), {"locked": True})
         self.assertFalse(sessao.estado()["desbloqueada"])
 
-    def test_unlocked_critical_action_does_not_ask_for_pin(self):
+    def test_unlocked_critical_action_requires_step_up_pin(self):
         sessao.desbloquear("pin")
         self.runtime.submit_command("confirm")
         events = self.events_until(lambda items: any(e.get("type") == "confirmation_request" for e in items))
         request = next(e for e in events if e.get("type") == "confirmation_request")
-        self.assertFalse(request["requires_pin"])
-        self.assertTrue(self.runtime.answer_confirmation(request["request_id"], True))
+        self.assertTrue(request["requires_pin"])
+        self.assertTrue(self.runtime.answer_confirmation(request["request_id"], True, "2468"))
         results = self.events_until(lambda items: any(e.get("type") == "command_result" for e in items))
         self.assertIs(next(e for e in results if e.get("type") == "command_result")["response"], True)
 

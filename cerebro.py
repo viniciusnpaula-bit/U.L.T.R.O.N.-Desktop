@@ -16,6 +16,7 @@ from openai import (
 import aprendizado
 import autoconhecimento
 import config
+import contexto_vivo
 import fast_path
 import ferramentas
 import latencia
@@ -312,13 +313,20 @@ _BLOCOS_DOMINIO_SISTEMA = {
         "(uma chamada por app, ou listar_volumes_apps para listar); ajustar_volume altera apenas o volume geral do PC."
     ),
     "web_palco": (
-        "Prioridade ao Modo Palco: sempre que o usuário pedir para ver, mostrar, exibir, assistir ou reproduzir um vídeo, "
+        "Prioridade e Proatividade no Modo Palco: sempre que o usuário pedir para ver, mostrar, exibir, assistir ou reproduzir um vídeo, "
         'imagem, notícias ou conteúdo visual (mesmo sem dizer "no palco"), priorize mostrar_na_interface para abrir direto '
         'no modo palco, em vez de usar youtube, abrir_site ou apenas pesquisar_web. Só abra no navegador externo se o '
         'usuário pedir explicitamente "no navegador" / "no chrome", ou se o palco recusar. Se o usuário pedir explicitamente '
         'para colocar ou mostrar uma receita, passo a passo, lista, resumo ou qualquer conteúdo "no modo palco" / "no palco", '
         'chame mostrar_na_interface com tipo="texto", alvo com o conteúdo completo bem formatado e titulo descritivo, além da '
         "resposta curta falando o essencial.\n"
+        "Projeção visual automática: ferramentas como clima, noticias, info_sistema, info_hardware, listar_agenda, "
+        "listar_lembretes e briefing_matinal já projetam gráficos e cartões visuais no palco automaticamente. Portanto, ao "
+        "respondê-las, dê um resumo curto e natural (1 a 2 frases) destacando o principal e avise brevemente que os gráficos/"
+        "detalhes estão no palco, em vez de ditar longas listas de números. Quando o usuário perguntar sobre amanhã no clima "
+        '(ex.: "clima pra amanhã"), chame clima com foco_dia="amanha". Sempre que o usuário pedir comparativos, rankings, '
+        "cronogramas, tabelas ou dados estruturados em outros temas, use proativamente mostrar_na_interface com tipo=\"painel\" "
+        "e JSON contendo {badge, subtitulo, metricas, grafico, itens} além da resposta curta.\n"
         'Para mostrar um vídeo no palco, use mostrar_na_interface com tipo="video" e o tema ou URL do vídeo no alvo '
         '(nunca use youtube nem tipo="site" com URL de busca do YouTube).'
     ),
@@ -333,12 +341,35 @@ _BLOCOS_DOMINIO_SISTEMA = {
 }
 
 
+_AVISO_SEM_FERRAMENTAS = (
+    "Neste turno nenhuma ferramenta está conectada: nunca afirme ter atualizado caminhos, "
+    "configurações, arquivos ou executado ações no PC; se o usuário pedir uma alteração real, "
+    "avise que não executou a ação e peça para confirmar o comando."
+)
+
+
+def _ultima_fala_assistente(recentes) -> str:
+    for msg in reversed(recentes or ()):
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            conteudo = str(msg.get("content") or "").strip()
+            if conteudo:
+                return conteudo
+    return ""
+
+
+def _rotear_com_contexto(texto: str, recentes) -> tuple[list[dict], list[str]]:
+    ultima_assistente = _ultima_fala_assistente(recentes)
+    if _aceita_param(ferramentas.rotear_ferramentas, "contexto_anterior"):
+        return ferramentas.rotear_ferramentas(texto, contexto_anterior=ultima_assistente)
+    return ferramentas.rotear_ferramentas(texto)
+
+
 def _regras_condicionais_sistema(dominios=None) -> str:
     if dominios is None:
         return "\n".join(_BLOCOS_DOMINIO_SISTEMA.values())
     dom_set = set(dominios)
     if not dom_set:
-        return ""
+        return _AVISO_SEM_FERRAMENTAS
     partes = []
     if dom_set & {"web_info", "otimizacao_pc", "sistema_apps", "fallback"}:
         partes.append(_BLOCOS_DOMINIO_SISTEMA["temperatura"])
@@ -348,7 +379,7 @@ def _regras_condicionais_sistema(dominios=None) -> str:
         partes.append(_BLOCOS_DOMINIO_SISTEMA["midia_apps"])
     if "midia_audio" in dom_set:
         partes.append(_BLOCOS_DOMINIO_SISTEMA["midia_volume_app"])
-    if dom_set & {"web_info", "fallback"}:
+    if dom_set & {"web_info", "sistema_apps", "agenda_lembretes", "fallback"}:
         partes.append(_BLOCOS_DOMINIO_SISTEMA["web_palco"])
     if "mobile_bridge" in dom_set:
         partes.append(_BLOCOS_DOMINIO_SISTEMA["mobile_bridge"])
@@ -415,6 +446,30 @@ def _contexto(texto, recentes=None):
         pass
     try:
         partes.append(nuance.instrucao(texto))
+    except Exception:
+        pass
+    try:
+        midia_ctx = None
+        try:
+            import midia_windows
+            midia_ctx = midia_windows.estado_atual()
+        except Exception:
+            midia_ctx = None
+        ram_pct = cpu_pct = None
+        try:
+            psutil_mod = __import__("psutil")
+            cpu_pct = float(psutil_mod.cpu_percent(interval=None))
+            ram_pct = float(psutil_mod.virtual_memory().percent)
+        except Exception:
+            pass
+        partes.append(
+            contexto_vivo.bloco_prompt(
+                perfil_id=personalidade.perfil_ativo_id(),
+                ram_percent=ram_pct,
+                cpu_percent=cpu_pct,
+                midia=midia_ctx,
+            )
+        )
     except Exception:
         pass
     return "".join(parte for parte in partes if parte)
@@ -1423,16 +1478,30 @@ def _skill_rapida(texto):
     return acao, skills.slugificar(achado.group(2).strip())
 
 
-def _executar_skill_rapida(acao, nome):
-    """Executa aprovação/descarte de skill pendente. Resposta curta (voz)."""
+def _executar_skill_rapida(acao, nome, confirmar=None, origem="desconhecida"):
+    """Executa aprovação/descarte de skill pendente validando segurança. Resposta curta (voz)."""
     import skills
     try:
         if acao == "aprovar":
+            cls = seguranca.Classificacao(
+                seguranca.ALTO,
+                "skill.aprovar",
+                False,
+                resumo=f"aprovar a skill pendente '{nome}'",
+            )
+            ok_auth, _ = seguranca.exigir_autorizacao(
+                cls,
+                "aprovar_skill",
+                {"nome": nome},
+                confirmar=confirmar,
+                origem=origem,
+            )
+            if not ok_auth:
+                return f"AÇÃO NEGADA: aprovação da skill '{nome}' exige confirmação explícita."
             slug = skills.aprovar(nome)
             return (f"Skill '{slug}' aprovada. O texto completo está no Telegram "
                     "(/skills) e na interface.")
-        skills.descartar(nome)
-        return f"Skill pendente '{nome}' descartada."
+        return ferramentas.executar("descartar_skill", {"nome": nome}, confirmar, origem)
     except ValueError as e:
         return str(e)
 
@@ -1685,6 +1754,10 @@ class _FrasesComRegistro:
     def resposta_pos_stream(self):
         return bool(self._estado.get("resposta_pos_stream"))
 
+    @property
+    def route(self):
+        return str(self._estado.get("route") or "cloud")
+
     def __iter__(self):
         return self
 
@@ -1708,7 +1781,7 @@ def processar_stream(texto, confirmar, origem="desconhecida"):
             memoria.salvar_msg("assistant", resp_prov)
             return _FrasesComRegistro(
                 iter([resp_prov]),
-                {"registro": registro.NEUTRO, "resposta_pos_stream": False},
+                {"registro": registro.NEUTRO, "resposta_pos_stream": False, "route": "fast_path"},
             ), (lambda: resp_prov)
 
     for atalho in seguranca.eh_parada(texto), _pedido_hora(texto), _acao_rapida(texto), \
@@ -1718,7 +1791,7 @@ def processar_stream(texto, confirmar, origem="desconhecida"):
             resposta = processar(texto, confirmar, origem)
             return _FrasesComRegistro(
                 iter([resposta]),
-                {"registro": registro.NEUTRO, "resposta_pos_stream": False},
+                {"registro": registro.NEUTRO, "resposta_pos_stream": False, "route": "fast_path"},
             ), (lambda: resposta)
 
     with _lock:
@@ -1727,8 +1800,8 @@ def processar_stream(texto, confirmar, origem="desconhecida"):
         _rastrear(origem, "intent_selected", "conversa", "intent", "selected")
         latencia.garantir_turno(origem)
         latencia.marcar("t_fim_stt", origem=origem) if latencia.atual() and latencia.atual().t_fim_stt is None else None
-        tools_selecionadas, dominios = ferramentas.rotear_ferramentas(texto)
         recentes = memoria.historico(config.HISTORICO_MSGS)
+        tools_selecionadas, dominios = _rotear_com_contexto(texto, recentes)
         sys_txt = _system(dominios=dominios) if _aceita_param(_system, "dominios") else _system()
         msgs = [{"role": "system", "content": sys_txt + _contexto(texto, recentes)}] + memoria.compactar_historico(recentes)
         msgs.append({"role": "user", "content": texto})
@@ -1743,6 +1816,7 @@ def processar_stream(texto, confirmar, origem="desconhecida"):
         "provedor_falhou": None,
         "registro": None,
         "resposta_pos_stream": False,
+        "route": "cloud",
         "finalizado": False,
         "resposta_final": "",
     }
@@ -1832,13 +1906,21 @@ def processar_stream(texto, confirmar, origem="desconhecida"):
                     resposta = personalidade.filtrar_servilismo(resposta)
                 except RuntimeError as e:
                     seguranca.log.error(str(e))
-                    resposta = personalidade.confirmacao_perfil("erro_nuvem")
+                    if not _provedores_com_chave():
+                        resposta = (
+                            "Modo de Diagnóstico ativo: nenhum provedor de IA com chave válida "
+                            "está configurado. Comandos locais rápidos continuam disponíveis."
+                        )
+                    else:
+                        resposta = personalidade.confirmacao_perfil("erro_nuvem")
             memoria.salvar_msg("user", texto)
             memoria.salvar_msg("assistant", resposta)
             try:
                 aprendizado.observar_interacao(texto, resposta)
             except Exception:
                 pass
+            if dominios and hasattr(ferramentas, "renovar_janela_dominio"):
+                ferramentas.renovar_janela_dominio()
             with estado_lock:
                 estado["finalizado"] = True
                 estado["resposta_final"] = resposta
@@ -1863,7 +1945,7 @@ def processar(texto, confirmar, origem="desconhecida"):
                 return resp_prov
         rapida = _skill_rapida(texto)
         if rapida:
-            resposta = _executar_skill_rapida(*rapida)
+            resposta = _executar_skill_rapida(*rapida, confirmar=confirmar, origem=origem)
             memoria.salvar_msg("user", texto)
             memoria.salvar_msg("assistant", resposta)
             return resposta
@@ -1899,8 +1981,8 @@ def processar(texto, confirmar, origem="desconhecida"):
             return resposta
         _rastrear(origem, "intent_selected", "conversa", "intent", "selected")
         latencia.garantir_turno(origem)
-        tools_selecionadas, dominios = ferramentas.rotear_ferramentas(texto)
         recentes = memoria.historico(config.HISTORICO_MSGS)
+        tools_selecionadas, dominios = _rotear_com_contexto(texto, recentes)
         sys_txt = _system(dominios=dominios) if _aceita_param(_system, "dominios") else _system()
         msgs = [{"role": "system", "content": sys_txt + _contexto(texto, recentes)}] + memoria.compactar_historico(recentes)
         msgs.append({"role": "user", "content": texto})
@@ -1909,7 +1991,14 @@ def processar(texto, confirmar, origem="desconhecida"):
             resposta = personalidade.filtrar_servilismo(_loop(msgs, confirmar, origem, **loop_kwargs))
         except RuntimeError as e:
             seguranca.log.error(str(e))
+            if not _provedores_com_chave():
+                return (
+                    "Modo de Diagnóstico ativo: nenhum provedor de IA com chave válida "
+                    "está configurado. Comandos locais rápidos continuam disponíveis."
+                )
             return personalidade.confirmacao_perfil("erro_nuvem")
+        if dominios and hasattr(ferramentas, "renovar_janela_dominio"):
+            ferramentas.renovar_janela_dominio()
         memoria.salvar_msg("user", texto)
         memoria.salvar_msg("assistant", resposta)
         try:

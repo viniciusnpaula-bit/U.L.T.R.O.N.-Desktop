@@ -27,16 +27,51 @@ def release_fake(tag="v9.9.9", nome_zip="ULTRON-Desktop-v9.9.9.zip", com_checksu
                        "html_url": "https://github.com/x/y/releases"}).encode()
 
 
-def zip_valido(versao="9.9.9"):
+def zip_valido(
+    versao="9.9.9",
+    *,
+    incluir_manifesto=True,
+    incluir_portable=True,
+    arquivos_extras=None,
+    corromper_hash=False,
+    manifest_version=None,
+    manifest_arch="win-x64",
+    hash_vazio=False,
+    incluir_protegidos=False,
+):
+    payloads = {
+        "electron/package.json": json.dumps({"version": versao}).encode("utf-8"),
+        "electron/site/index.html": b"<html></html>",
+        "cerebro.py": b"print('oi')",
+        "ULTRON.exe": b"MZnovo",
+    }
+    manifest_files = {}
+    for rel, raw in payloads.items():
+        digest = "" if hash_vazio else hashlib.sha256(raw).hexdigest()
+        if corromper_hash and rel == "cerebro.py":
+            digest = "0" * 64
+        manifest_files[rel] = {"sha256": digest, "size": len(raw)}
+
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("electron/package.json", json.dumps({"version": versao}))
-        archive.writestr("electron/site/index.html", "<html></html>")
-        archive.writestr("cerebro.py", "print('oi')")
-        archive.writestr("dados/ultron.db", b"nao pode entrar")
-        archive.writestr(".env", "GEMINI_API_KEY=nao pode entrar")
-        archive.writestr("notas.exe", b"MZ")
-        archive.writestr("ULTRON.exe", b"MZnovo")
+        for rel, raw in payloads.items():
+            archive.writestr(rel, raw)
+        if incluir_portable:
+            archive.writestr(".portable", f"ULTRON Portable v{versao}\n".encode("utf-8"))
+        if incluir_protegidos:
+            archive.writestr("dados/ultron.db", b"nao pode entrar")
+            archive.writestr(".env", "GEMINI_API_KEY=nao pode entrar")
+        for extra_rel, extra_raw in (arquivos_extras or {}).items():
+            archive.writestr(extra_rel, extra_raw)
+        if incluir_manifesto:
+            manifest = {
+                "schema": 1,
+                "app": "U.L.T.R.O.N. Desktop",
+                "version": versao if manifest_version is None else manifest_version,
+                "arch": manifest_arch,
+                "files": manifest_files,
+            }
+            archive.writestr("RELEASE_MANIFEST.json", json.dumps(manifest).encode("utf-8"))
     return buffer.getvalue()
 
 
@@ -58,12 +93,16 @@ class UpdateManagerTests(unittest.TestCase):
         (self.root / "electron").mkdir(parents=True)
         (self.root / "electron" / "package.json").write_text(json.dumps({"version": "1.9.4"}), encoding="utf-8")
         (self.root / "ULTRON.exe").write_bytes(b"MZ")
+        self._orig_localappdata = os.environ.get("LOCALAPPDATA")
         os.environ["LOCALAPPDATA"] = str(Path(self.temp.name) / "AppData")
         self.manager = atualizacao.UpdateManager(self.root)
 
     def tearDown(self):
         os.environ.pop("ULTRON_UPDATE_ALLOW_HTTP", None)
-        os.environ.pop("LOCALAPPDATA", None)
+        if self._orig_localappdata is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = self._orig_localappdata
         self.temp.cleanup()
 
     def test_version_compare_only_offers_newer_releases(self):
@@ -130,8 +169,8 @@ class UpdateManagerTests(unittest.TestCase):
         self.assertTrue(self.manager.rollback())
         self.assertEqual((self.root / "cerebro.py").read_text(encoding="utf-8"), "antigo")
 
-    def _aplicar(self, conteudo, checksums_top="sha256-ok", assinatura="valida", adulterar_sums=False):
-        pacote = zip_valido()
+    def _aplicar(self, conteudo=None, checksums_top="sha256-ok", assinatura="valida", adulterar_sums=False):
+        pacote = zip_valido() if conteudo is None else conteudo
         digest = hashlib.sha256(pacote).hexdigest()
         destino = Path(self.temp.name) / "pacote.zip"
         destino.write_bytes(pacote)
@@ -181,32 +220,158 @@ class UpdateManagerTests(unittest.TestCase):
     def test_apply_applies_what_it_can_and_never_touches_user_data(self):
         job = self._aplicar(zip_valido())
         self.assertEqual(job["status"], "pronto", job.get("message"))
-        # código novo já está no disco: sem reinício, a próxima execução usa a versão nova
-        self.assertTrue((self.root / "cerebro.py").is_file())
-        self.assertEqual((self.root / "cerebro.py").read_text(encoding="utf-8"), "print('oi')")
-        # dados do usuário nunca são copiados do pacote
+        # Fase de preparo nunca sobrescreve a instalação ativa nem copia dados do usuário
+        self.assertFalse((self.root / "cerebro.py").exists())
         self.assertFalse((self.root / "dados" / "ultron.db").exists())
         self.assertFalse((self.root / ".env").exists())
-        self.assertIn("applied", job)
-        if job.get("needs_restart"):
-            # quando sobra arquivo em uso, existe o script que termina o serviço
-            script = Path(job["script"]).read_text(encoding="utf-8")
-            self.assertIn("tasklist", script)
-            self.assertIn("start", script)
-            for pasta in ("venv", ".venv", "node_modules", "__pycache__", "dados", "logs", ".git", "build"):
-                self.assertIn(pasta, script)
+        self.assertFalse((self.root / ".portable").exists())
+        self.assertEqual(job["applied"], 0)
+        self.assertGreaterEqual(job["pending"], 1)
+        self.assertTrue(job["needs_restart"])
+        # Staging fica sob _updates_root() e não extrai .portable
+        stagings = list(self.manager._updates_root().glob("staging-*"))
+        self.assertEqual(len(stagings), 1)
+        self.assertFalse((stagings[0] / "staging" / ".portable").exists())
+        script = Path(job["script"]).read_text(encoding="utf-8")
+        self.assertIn("Get-Process", script)
+        self.assertIn("Start-Process", script)
+        self.assertIn("pending_verify.json", script)
+        for pasta in ("venv", ".venv", "node_modules", "__pycache__", "dados", "logs", ".git", "build"):
+            self.assertIn(pasta, script)
+
+    def test_extrair_zip_rejeita_zip_bomb_tamanho_e_contagem(self):
+        zip_bytes = zip_valido()
+        zpath = Path(self.temp.name) / "bomb.zip"
+        zpath.write_bytes(zip_bytes)
+
+        staging1 = Path(self.temp.name) / "st1"
+        staging1.mkdir()
+        with patch.object(atualizacao, "MAX_UNCOMPRESSED_BYTES", 10):
+            with self.assertRaises(atualizacao.UpdateError):
+                self.manager._extrair_zip_seguro(zpath, staging1)
+
+        staging2 = Path(self.temp.name) / "st2"
+        staging2.mkdir()
+        with patch.object(atualizacao, "MAX_ZIP_FILES", 2):
+            with self.assertRaises(atualizacao.UpdateError):
+                self.manager._extrair_zip_seguro(zpath, staging2)
+
+    def test_extrair_zip_rejeita_symlink_traversal_e_drive_relative(self):
+        import stat
+        casos = [
+            ("../evil.py", b"x", 0),
+            ("/abs/evil.py", b"x", 0),
+            ("C:evil.py", b"x", 0),
+            ("foo:stream.py", b"x", 0),
+            ("link.py", b"/etc/passwd", (stat.S_IFLNK | 0o777) << 16),
+        ]
+        for idx, (nome, conteudo, ext_attr) in enumerate(casos):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as arc:
+                info = zipfile.ZipInfo(nome)
+                if ext_attr:
+                    info.external_attr = ext_attr
+                arc.writestr(info, conteudo)
+            zp = Path(self.temp.name) / f"bad-{idx}.zip"
+            zp.write_bytes(buf.getvalue())
+            st = Path(self.temp.name) / f"st-bad-{idx}"
+            st.mkdir()
+            with self.assertRaises(atualizacao.UpdateError, msg=f"Deveria rejeitar {nome}"):
+                self.manager._extrair_zip_seguro(zp, st)
+
+    def test_extrair_zip_aceita_apenas_portable_raiz_e_rejeita_protegidos_e_extras(self):
+        # .portable grande demais na raiz é rejeitado
+        job_port_big = self._aplicar(
+            zip_valido(incluir_portable=False, arquivos_extras={".portable": b"X" * 300})
+        )
+        self.assertEqual(job_port_big["status"], "erro")
+
+        # .env ou dados/ no ZIP são rejeitados (fail-closed)
+        job_prot = self._aplicar(zip_valido(incluir_protegidos=True))
+        self.assertEqual(job_prot["status"], "erro")
+        self.assertIn("protegido", job_prot["message"].lower())
+
+        # Arquivo extra não declarado no manifesto é rejeitado
+        job_extra = self._aplicar(zip_valido(arquivos_extras={"notas.exe": b"MZ"}))
+        self.assertEqual(job_extra["status"], "erro")
+        self.assertIn("extra", job_extra["message"].lower())
+
+    def test_manifesto_obrigatorio_rejeita_ausente_corrompido_hash_vazio_divergente_e_arquivo_extra(self):
+        for label, pkg in (
+            ("ausente", zip_valido(incluir_manifesto=False)),
+            ("corrompido_json", zip_valido(incluir_manifesto=False, arquivos_extras={"RELEASE_MANIFEST.json": b"{invalid"})),
+            ("arch_invalida", zip_valido(manifest_arch="linux-x64")),
+            ("hash_vazio", zip_valido(hash_vazio=True)),
+            ("hash_divergente", zip_valido(corromper_hash=True)),
+            ("arquivo_extra", zip_valido(arquivos_extras={"nao_declarado.py": b"print(1)"})),
+        ):
+            mgr = atualizacao.UpdateManager(self.root)
+            self.manager = mgr
+            job = self._aplicar(pkg)
+            self.assertEqual(job["status"], "erro", f"Caso {label} deveria falhar, obteve: {job}")
+
+    def test_anti_downgrade_e_version_binding_rejeitam_versao_igual_menor_ou_divergente(self):
+        # Tentativa de replay/downgrade: root já em 1.9.4
+        for versao_alvo in ("1.9.4", "1.0.0"):
+            st_dir = Path(self.temp.name) / f"downgrade-{versao_alvo}"
+            st_dir.mkdir()
+            with zipfile.ZipFile(io.BytesIO(zip_valido(versao=versao_alvo))) as arc:
+                arc.extractall(st_dir)
+            with self.assertRaises(atualizacao.UpdateError):
+                self.manager._validar_release_manifest(st_dir, target_version=versao_alvo)
+
+        # Divergência entre tag do release e manifesto
+        job_div_tag = self._aplicar(zip_valido(versao="9.9.9", manifest_version="9.9.8"))
+        self.assertEqual(job_div_tag["status"], "erro")
+
+        # Divergência entre manifesto e electron/package.json
+        st_div = Path(self.temp.name) / "div-pkg"
+        st_div.mkdir()
+        with zipfile.ZipFile(io.BytesIO(zip_valido(versao="9.9.9", manifest_version="9.9.8"))) as arc:
+            arc.extractall(st_div)
+        with self.assertRaises(atualizacao.UpdateError):
+            self.manager._validar_release_manifest(st_div, target_version="9.9.8")
+
+    def test_overrides_http_e_repo_por_ambiente_sao_ignorados(self):
+        with patch.dict(
+            os.environ,
+            {"ULTRON_UPDATE_ALLOW_HTTP": "1", "ULTRON_UPDATE_REPO": "atacante/evil"},
+        ):
+            mgr = atualizacao.UpdateManager(self.root)
+            self.assertEqual(mgr.repo, atualizacao.DEFAULT_REPO)
+            with self.assertRaises(atualizacao.UpdateError):
+                atualizacao._url_permitida("http://api.github.com/repos/x/y", atualizacao.ALLOWED_HOSTS)
+
+    def test_staging_controlado_limpo_em_erro_e_retencao_backups(self):
+        job_err = self._aplicar(zip_valido(corromper_hash=True))
+        self.assertEqual(job_err["status"], "erro")
+        self.assertEqual(list(self.manager._updates_root().glob("staging-*")), [])
+
+        upd = self.manager._updates_root()
+        bkps = []
+        for idx in range(4):
+            b = upd / f"backup-1.9.{idx}-20261208-01000{idx}"
+            b.mkdir(parents=True)
+            (b / "cerebro.py").write_text(str(idx), encoding="utf-8")
+            os.utime(b, (1000 + idx * 10, 1000 + idx * 10))
+            bkps.append(b)
+
+        # Protege o backup mais antigo via pending_verify em rollback_failed
+        pv = self.manager._pending_verify_path()
+        pv.parent.mkdir(parents=True, exist_ok=True)
+        pv.write_text(json.dumps({"state": "rollback_failed", "backup": str(bkps[0])}), encoding="utf-8")
+
+        self.manager._limpar_artefatos_antigos()
+        restantes = sorted(p.name for p in upd.glob("backup-*"))
+        self.assertEqual(restantes, sorted([bkps[0].name, bkps[2].name, bkps[3].name]))
 
     def test_restart_is_only_requested_when_a_file_is_locked(self):
-        # ULTRON.exe está em uso (simulado com um erro de permissão): precisa reiniciar
-        def copia_bloqueada(origem, destino, *_a, **_k):
-            if str(destino).endswith("ULTRON.exe"):
-                raise PermissionError("em uso")
-            return None
-        with patch.object(atualizacao.shutil, "copy2", side_effect=copia_bloqueada):
-            job = self._aplicar(zip_valido())
+        # Preparação em staging sempre exige execução explícita via script transacional, sem tocar ULTRON.exe
+        job = self._aplicar(zip_valido())
         self.assertEqual(job["status"], "pronto")
         self.assertTrue(job["needs_restart"])
         self.assertTrue(job.get("script"))
+        self.assertEqual((self.root / "ULTRON.exe").read_bytes(), b"MZ")
 
     def test_signed_sums_is_required(self):
         job = self._aplicar(zip_valido(), assinatura="ausente")
@@ -255,22 +420,135 @@ class UpdateManagerTests(unittest.TestCase):
         self.assertEqual(self.manager._job["status"], "erro")
         self.assertIn("SHA256SUMS", self.manager._job["message"])
 
-    def test_runtime_is_protected_in_apply_now_and_script(self):
+    def test_runtime_and_app_asar_are_updated_transactionally(self):
         (self.root / "runtime" / "python").mkdir(parents=True)
-        (self.root / "runtime" / "python" / "python.exe").write_bytes(b"real-runtime")
+        (self.root / "runtime" / "python" / "python.exe").write_bytes(b"old-runtime")
+        (self.root / "electron" / "win-unpacked" / "resources").mkdir(parents=True)
+        (self.root / "electron" / "win-unpacked" / "resources" / "app.asar").write_bytes(b"old-asar")
+
         staging = Path(self.temp.name) / "staging"
         (staging / "runtime" / "python").mkdir(parents=True)
-        (staging / "runtime" / "python" / "python.exe").write_bytes(b"overwrite")
+        (staging / "runtime" / "python" / "python.exe").write_bytes(b"new-runtime")
+        (staging / "electron" / "win-unpacked" / "resources").mkdir(parents=True)
+        (staging / "electron" / "win-unpacked" / "resources" / "app.asar").write_bytes(b"new-asar")
         (staging / "cerebro.py").write_text("atualizado", encoding="utf-8")
 
         aplicados, _pendentes, backup = self.manager._apply_now(staging)
         self.assertIn("cerebro.py", aplicados)
-        self.assertNotIn("runtime/python/python.exe", aplicados)
-        self.assertEqual((self.root / "runtime" / "python" / "python.exe").read_bytes(), b"real-runtime")
+        self.assertIn("runtime/python/python.exe", aplicados)
+        self.assertIn("electron/win-unpacked/resources/app.asar", aplicados)
 
-        script_path = self.manager._write_apply_script(staging, backup)
+        script_path = self.manager._write_apply_script(staging, backup, target_version="9.9.9")
         conteudo = script_path.read_text(encoding="utf-8")
-        self.assertIn(" runtime ", conteudo)
+        self.assertNotIn("/XD runtime", conteudo)
+        self.assertTrue(str(script_path).endswith(".ps1"))
+        self.assertIn("U.L.T.R.O.N. Desktop", conteudo)
+        self.assertIn("pending_verify.json", conteudo)
+
+    def test_desktop_runtime_separa_preparo_alto_de_execucao_critica_com_pin(self):
+        import config
+        import desktop_runtime
+        import seguranca
+        import sessao
+        import threading
+
+        orig_hash = getattr(config, "PIN_HASH", "")
+        config.PIN_HASH = seguranca.gerar_pin_hash("739150")
+        sessao.desbloquear("pin")
+        self.addCleanup(sessao.bloquear)
+        self.addCleanup(setattr, config, "PIN_HASH", orig_hash)
+
+        rt = desktop_runtime.DesktopRuntime(start_voice=False)
+        chamadas = {"apply": 0, "launch": 0, "rollback": 0, "shutdown": 0}
+
+        class FakeUpdater:
+            def __init__(self):
+                self._job = None
+
+            def apply(self, *, restart_after: bool = False):
+                chamadas["apply"] += 1
+                self._job = {"status": "pronto", "needs_restart": True, "version": "9.9.9"}
+                return dict(self._job)
+
+            def launch_apply(self):
+                chamadas["launch"] += 1
+                return True
+
+            def rollback(self):
+                chamadas["rollback"] += 1
+                return True
+
+        rt._updater = FakeUpdater()
+        rt.request_shutdown = lambda: chamadas.__setitem__("shutdown", chamadas["shutdown"] + 1)
+
+        parar = threading.Event()
+        self.addCleanup(parar.set)
+
+        def responder(aprovado: bool, pin: str | None = None):
+            while not parar.is_set():
+                for ev in rt.poll_events():
+                    if ev.get("type") == "confirmation_request":
+                        rt.answer_confirmation(
+                            ev["request_id"],
+                            aprovado,
+                            pin=pin,
+                            operation_digest=ev.get("operation_digest"),
+                        )
+                        return
+                parar.wait(0.01)
+
+        # Sem aprovação -> preparo negado e nada executa
+        t0 = threading.Thread(target=responder, args=(False, None), daemon=True)
+        t0.start()
+        with self.assertRaises(PermissionError):
+            rt.update_and_restart()
+        t0.join(timeout=2)
+        self.assertEqual(chamadas, {"apply": 0, "launch": 0, "rollback": 0, "shutdown": 0})
+
+        # Aprovado preparo (ALTO sem PIN), mesmo chamado 2x com status=pronto, NUNCA dispara launch nem shutdown
+        t1 = threading.Thread(target=responder, args=(True, None), daemon=True)
+        t1.start()
+        res1 = rt.update_and_restart()
+        t1.join(timeout=2)
+        self.assertEqual(res1["status"], "baixando")
+
+        t2 = threading.Thread(target=responder, args=(True, None), daemon=True)
+        t2.start()
+        res2 = rt.update_and_restart()
+        t2.join(timeout=2)
+        self.assertEqual(res2["status"], "pronto")
+        self.assertEqual(chamadas["launch"], 0)
+        self.assertEqual(chamadas["shutdown"], 0)
+
+        # Execução (CRITICO) falha sem PIN / com PIN errado e só dispara com PIN PBKDF2 válido
+        with patch.object(desktop_runtime, "ARQUIVO_SESSAO", Path(self.temp.name) / "sessao.json"):
+            t3 = threading.Thread(target=responder, args=(True, "000000"), daemon=True)
+            t3.start()
+            with self.assertRaises(PermissionError):
+                rt.launch_update()
+            t3.join(timeout=2)
+            self.assertEqual(chamadas["launch"], 0)
+
+            t4 = threading.Thread(target=responder, args=(True, "739150"), daemon=True)
+            t4.start()
+            self.assertTrue(rt.launch_update())
+            t4.join(timeout=2)
+            self.assertEqual(chamadas["launch"], 1)
+            self.assertEqual(chamadas["shutdown"], 1)
+
+            # Rollback (CRITICO) exige PIN válido
+            t5 = threading.Thread(target=responder, args=(True, None), daemon=True)
+            t5.start()
+            with self.assertRaises(PermissionError):
+                rt.rollback_update()
+            t5.join(timeout=2)
+            self.assertEqual(chamadas["rollback"], 0)
+
+            t6 = threading.Thread(target=responder, args=(True, "739150"), daemon=True)
+            t6.start()
+            self.assertTrue(rt.rollback_update())
+            t6.join(timeout=2)
+            self.assertEqual(chamadas["rollback"], 1)
 
 
 if __name__ == "__main__":

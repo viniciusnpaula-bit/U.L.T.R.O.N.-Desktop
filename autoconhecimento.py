@@ -55,7 +55,7 @@ _GRUPOS = {
         "desconectar_bluetooth_inativo", "configurar_bloco2",
     ),
     "janelas e programas": (
-        "abrir_programa", "fechar_aplicativo", "minimizar_janelas", "alternar_modo_escuro",
+        "abrir_programa", "registrar_programa", "fechar_aplicativo", "minimizar_janelas", "alternar_modo_escuro",
     ),
     "sistema e hardware": (
         "ajustar_brilho", "ajustar_volume", "bloquear_tela", "cancelar_desligamento",

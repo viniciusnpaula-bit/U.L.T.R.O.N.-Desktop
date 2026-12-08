@@ -45,6 +45,7 @@ OUTROS = ("telegram_token", "telegram_uid")
 SERVICOS = ("email_endereco", "email_senha", "spotify_client_id",
             "spotify_client_secret", "spotify_refresh", "voz_nuvem_chave")
 CREDENCIAIS = PROVEDORES + OUTROS + SERVICOS
+_INTERNOS = ("pin_hash",)
 _ATRIBUTO = {"email_endereco": "EMAIL_ENDERECO", "email_senha": "EMAIL_SENHA",
              "spotify_client_id": "SPOTIFY_CLIENT_ID",
              "spotify_client_secret": "SPOTIFY_CLIENT_SECRET",
@@ -259,6 +260,10 @@ def _esquecer_cache() -> None:
     except Exception:
         pass
     try:
+        _redacao_extra()
+    except Exception:
+        pass
+    try:
         import cerebro
         cerebro.esquecer_clientes()
     except Exception:
@@ -359,6 +364,88 @@ def status() -> dict:
     }
 
 
+def guardar_pin_hash(hash_str: str) -> None:
+    """Armazena apenas o hash PBKDF2-SHA256 do PIN cifrado via DPAPI/AES-256-GCM."""
+    limpo = str(hash_str or "").strip()
+    if not limpo.startswith("pbkdf2_sha256$"):
+        raise ValueError("Formato de hash de PIN inválido.")
+    with _trava:
+        dados = _ler()
+        dados["pin_hash"] = {"valor": _cifrar(limpo), "em": time.time(), "interno": True}
+        _gravar(dados)
+    _esquecer_cache()
+
+
+def obter_pin_hash() -> str:
+    """Retorna o hash PBKDF2-SHA256 do PIN armazenado no cofre, ou vazio."""
+    return obter("pin_hash")
+
+
+def remover_pin_hash() -> None:
+    """Remove o hash do PIN do cofre e da memória."""
+    with _trava:
+        dados = _ler()
+        if "pin_hash" in dados:
+            dados.pop("pin_hash", None)
+            _gravar(dados)
+    try:
+        import config
+        config.PIN_HASH = ""
+    except Exception:
+        pass
+    _esquecer_cache()
+
+
+def migrar_pin_legado() -> bool:
+    """Migra ULTRON_PIN em texto claro do .env para PBKDF2-SHA256 cifrado no cofre DPAPI."""
+    try:
+        import config
+        import seguranca
+    except Exception:
+        return False
+    pin_texto = str(getattr(config, "PIN", "") or "").strip()
+    if not pin_texto:
+        return False
+    if getattr(config, "PIN_HASH", "") or obter_pin_hash():
+        config.PIN = ""
+        return False
+    if not (4 <= len(pin_texto) <= 64):
+        config.PIN = ""
+        return False
+    try:
+        hash_novo = seguranca.gerar_pin_hash(pin_texto)
+        guardar_pin_hash(hash_novo)
+        config.PIN_HASH = hash_novo
+        config.PIN = ""
+        seguranca.log.warning(
+            "ULTRON_PIN legado migrado automaticamente para hash PBKDF2 no cofre DPAPI; "
+            "remova ULTRON_PIN do arquivo .env."
+        )
+        return True
+    except Exception:
+        return False
+
+
+def selo_hmac(dados: bytes) -> str:
+    """Gera selo HMAC-SHA256 usando a chave local do cofre para integridade de estado."""
+    import hmac as _hmac
+    chave, _ = _chave_local(criar=True)
+    return _hmac.new(chave, bytes(dados), "sha256").hexdigest()
+
+
+def verificar_selo_hmac(dados: bytes, selo: str) -> bool:
+    """Verifica selo HMAC-SHA256 contra a chave local do cofre."""
+    import hmac as _hmac
+    if not isinstance(selo, str) or len(selo) != 64:
+        return False
+    try:
+        chave, _ = _chave_local(criar=False)
+    except ChaveIndisponivel:
+        return False
+    esperado = _hmac.new(chave, bytes(dados), "sha256").hexdigest()
+    return _hmac.compare_digest(esperado, selo.lower())
+
+
 def aplicar_na_config() -> dict:
     """Passa as chaves do cofre para config em memória (chamado na inicialização)."""
     import config
@@ -376,6 +463,10 @@ def aplicar_na_config() -> dict:
     if uid.isdigit():
         config.TELEGRAM_USER_ID = int(uid)
         aplicadas.append("telegram_uid")
+    pin_h = obter_pin_hash()
+    if pin_h and pin_h.startswith("pbkdf2_sha256$"):
+        config.PIN_HASH = pin_h
+        aplicadas.append("pin_hash")
     for nome, atributo in _ATRIBUTO.items():
         valor = obter(nome)
         if valor:
@@ -388,7 +479,7 @@ def _redacao_extra() -> None:
     """Faz o redator de logs mascarar também o que está no cofre."""
     try:
         import seguranca
-        valores = [obter(n) for n in CREDENCIAIS]
+        valores = [obter(n) for n in CREDENCIAIS + _INTERNOS]
         seguranca.SEGREDOS_COFRE = tuple(v for v in valores if v and len(v) >= 4)
     except Exception:
         pass

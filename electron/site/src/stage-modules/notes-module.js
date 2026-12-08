@@ -1,5 +1,6 @@
-// Módulo IStageModule: Agenda & Notas Rápidas em Markdown (DOM API segura, sem innerHTML).
+// Módulo IStageModule: Split-Pane Editorial 35% Agenda / 65% Notas Markdown (DOM API segura, sem innerHTML).
 import { applyObsidianPanelStyle } from './text-effects.js';
+import { createSvgIcon } from './svg-icons.js';
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -84,6 +85,17 @@ function renderSafeMarkdown(target, markdown) {
   }
 }
 
+function formatEditorialDate(d = new Date()) {
+  try {
+    const wk = d.toLocaleDateString('pt-BR', { weekday: 'short' }).replace('.', '').toUpperCase();
+    const day = String(d.getDate()).padStart(2, '0');
+    const mon = d.toLocaleDateString('pt-BR', { month: 'short' }).replace('.', '').toUpperCase();
+    return `${wk} · ${day} ${mon}`;
+  } catch {
+    return 'HOJE';
+  }
+}
+
 export const notesModule = {
   id: 'notes',
   kind: 'notes',
@@ -93,46 +105,75 @@ export const notesModule = {
   mount(container, ctx) {
     const root = el('div', 'stage-mod stage-mod-notes');
 
-    // Coluna esquerda: Agenda + Lembretes do núcleo
-    const left = el('section', 'notes-col');
-    applyObsidianPanelStyle(left, { radius: '12px' });
-    left.style.padding = '12px';
-    const leftHead = el('div', 'notes-col-head');
-    leftHead.append(el('span', 'eyebrow', 'agenda e lembretes'));
-    const refreshAgendaBtn = el('button', 'ghost tiny', 'atualizar');
+    // Coluna esquerda (35%): Agenda com hierarquia de data + timeline vertical
+    const left = el('aside', 'notes-agenda-pane');
+    applyObsidianPanelStyle(left, { radius: '14px', background: 'rgba(13, 17, 24, 0.44)' });
+
+    const leftHead = el('div', 'notes-agenda-head');
+    const dateStack = el('div', 'notes-date-stack');
+    dateStack.append(el('span', 'eyebrow', 'Agenda'), el('strong', 'notes-date-label', formatEditorialDate()));
+    const refreshAgendaBtn = el('button', 'ghost tiny btn-icon');
     refreshAgendaBtn.type = 'button';
-    leftHead.append(refreshAgendaBtn);
-    const agendaList = el('div', 'notes-agenda-list');
+    refreshAgendaBtn.title = 'Atualizar agenda';
+    refreshAgendaBtn.setAttribute('aria-label', 'Atualizar agenda');
+    refreshAgendaBtn.append(createSvgIcon('refresh', { size: 13 }), el('span', '', 'atualizar'));
+    leftHead.append(dateStack, refreshAgendaBtn);
+
+    const agendaList = el('div', 'notes-timeline');
     left.append(leftHead, agendaList);
 
-    // Coluna direita: Notas rápidas Markdown
-    const right = el('section', 'notes-col');
-    applyObsidianPanelStyle(right, { radius: '12px' });
-    right.style.padding = '12px';
-    const rightHead = el('div', 'notes-col-head');
-    rightHead.append(el('span', 'eyebrow', 'notas rápidas'));
-    const newNoteBtn = el('button', 'ghost tiny', '+ nova');
-    newNoteBtn.type = 'button';
-    const previewBtn = el('button', 'ghost tiny', 'visualizar');
-    previewBtn.type = 'button';
-    const sendNoteBtn = el('button', 'ghost tiny', 'enviar ao núcleo');
-    sendNoteBtn.type = 'button';
-    rightHead.append(newNoteBtn, previewBtn, sendNoteBtn);
+    // Coluna direita (65%): Editor moderno estilo Obsidian/Linear
+    const right = el('section', 'notes-editor-pane');
+    applyObsidianPanelStyle(right, { radius: '14px', background: 'rgba(11, 14, 20, 0.62)' });
 
+    const editorTop = el('div', 'notes-editor-top');
+    const pillsWrap = el('div', 'notes-tabs-bar');
     const pills = el('div', 'notes-pills');
+    const newNoteBtn = el('button', 'ghost tiny btn-icon notes-add-btn');
+    newNoteBtn.type = 'button';
+    newNoteBtn.title = 'Nova nota';
+    newNoteBtn.append(createSvgIcon('plus', { size: 13 }), el('span', '', 'nova'));
+    pillsWrap.append(pills, newNoteBtn);
+
+    const segmented = el('div', 'notes-segmented');
+    segmented.setAttribute('role', 'group');
+    segmented.setAttribute('aria-label', 'Modo de visualização');
+    const editModeBtn = el('button', 'notes-seg-btn', 'Editar');
+    editModeBtn.type = 'button';
+    editModeBtn.setAttribute('aria-pressed', 'true');
+    const previewModeBtn = el('button', 'notes-seg-btn', 'Preview');
+    previewModeBtn.type = 'button';
+    previewModeBtn.setAttribute('aria-pressed', 'false');
+    segmented.append(editModeBtn, previewModeBtn);
+
+    editorTop.append(pillsWrap, segmented);
+
     const editor = document.createElement('textarea');
     editor.className = 'notes-editor';
     editor.placeholder = 'Escreva sua nota em Markdown (# Título, - item, **negrito**, `código`)…';
     const preview = el('div', 'notes-preview');
     preview.hidden = true;
 
-    right.append(rightHead, pills, editor, preview);
+    const editorFoot = el('div', 'notes-editor-foot');
+    const statsEl = el('span', 'notes-stats', '0 caracteres');
+    const sendNoteBtn = el('button', 'ghost tiny btn-icon notes-send-btn');
+    sendNoteBtn.type = 'button';
+    sendNoteBtn.append(createSvgIcon('send', { size: 13 }), el('span', '', 'Enviar ao Núcleo'));
+    editorFoot.append(statsEl, sendNoteBtn);
+
+    right.append(editorTop, editor, preview, editorFoot);
     root.append(left, right);
     container.replaceChildren(root);
 
     let notes = loadNotes();
     let activeId = notes[0]?.id || null;
     let previewMode = false;
+
+    function updateStats(text) {
+      const str = String(text || '');
+      const words = str.trim() ? str.trim().split(/\s+/).length : 0;
+      statsEl.textContent = `${str.length} chars · ${words} palavras`;
+    }
 
     function paintNotes() {
       pills.replaceChildren();
@@ -150,6 +191,7 @@ export const notesModule = {
       if (cur) {
         activeId = cur.id;
         editor.value = cur.body || '';
+        updateStats(editor.value);
         renderSafeMarkdown(preview, cur.body || '');
       }
     }
@@ -159,7 +201,7 @@ export const notesModule = {
       if (!clean) return false;
       const note = {
         id: `n-${Date.now()}`,
-        title: clean.split(/\r?\n/)[0].slice(0, 22) || 'Nota',
+        title: clean.split(/\r?\n/)[0].replace(/^#+\s*/, '').slice(0, 22) || 'Nota',
         body: clean,
         updatedAt: Date.now(),
       };
@@ -170,10 +212,29 @@ export const notesModule = {
       return true;
     }
 
+    function setPreviewMode(on) {
+      previewMode = Boolean(on);
+      editor.hidden = previewMode;
+      preview.hidden = !previewMode;
+      editModeBtn.setAttribute('aria-pressed', String(!previewMode));
+      previewModeBtn.setAttribute('aria-pressed', String(previewMode));
+      if (previewMode) renderSafeMarkdown(preview, editor.value);
+    }
+
+    function renderEmptyAgenda(msg) {
+      const box = el('div', 'notes-agenda-empty');
+      box.append(
+        createSvgIcon('calendar', { size: 22 }),
+        el('strong', '', 'Agenda livre'),
+        el('p', 'micro nano', msg),
+      );
+      agendaList.replaceChildren(box);
+    }
+
     async function loadAgenda() {
-      agendaList.replaceChildren(el('p', 'micro nano', 'Carregando agenda…'));
+      agendaList.replaceChildren(el('p', 'micro nano notes-agenda-loading', 'Consultando compromissos…'));
       if (typeof ctx?.loadAgenda !== 'function') {
-        agendaList.replaceChildren(el('p', 'micro nano', 'Agenda indisponível no modo atual.'));
+        renderEmptyAgenda('Agenda indisponível no modo atual.');
         return;
       }
       try {
@@ -182,23 +243,35 @@ export const notesModule = {
         const lembretes = Array.isArray(res?.lembretes) ? res.lembretes : [];
         agendaList.replaceChildren();
         if (!eventos.length && !lembretes.length) {
-          agendaList.append(el('p', 'micro nano', 'Nenhum compromisso ou lembrete pendente.'));
+          renderEmptyAgenda('Nenhum compromisso ou lembrete pendente.');
           return;
         }
+        const now = new Date();
+        const nowStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+        const nowMarker = el('div', 'notes-timeline-now');
+        nowMarker.append(el('span', 'notes-now-dot'), el('span', 'notes-now-time', `Agora · ${nowStr}`));
+        agendaList.append(nowMarker);
+
         for (const ev of eventos) {
-          const card = el('div', 'notes-agenda-item');
-          card.append(el('strong', '', ev.titulo || ev.resumo || String(ev)));
-          if (ev.quando || ev.horario) card.append(el('span', 'micro nano', ev.quando || ev.horario));
+          const card = el('div', 'notes-timeline-item');
+          card.append(el('span', 'notes-tl-dot'));
+          const body = el('div', 'notes-tl-content');
+          body.append(el('strong', '', ev.titulo || ev.resumo || String(ev)));
+          if (ev.quando || ev.horario) body.append(el('span', 'notes-tl-time', ev.quando || ev.horario));
+          card.append(body);
           agendaList.append(card);
         }
         for (const lb of lembretes) {
-          const card = el('div', 'notes-agenda-item');
-          card.append(el('strong', '', lb.texto || lb.lembrete || String(lb)));
-          if (lb.quando) card.append(el('span', 'micro nano', lb.quando));
+          const card = el('div', 'notes-timeline-item is-reminder');
+          card.append(el('span', 'notes-tl-dot'));
+          const body = el('div', 'notes-tl-content');
+          body.append(el('strong', '', lb.texto || lb.lembrete || String(lb)));
+          if (lb.quando) body.append(el('span', 'notes-tl-time', lb.quando));
+          card.append(body);
           agendaList.append(card);
         }
       } catch {
-        agendaList.replaceChildren(el('p', 'micro nano', 'Não foi possível consultar a agenda agora.'));
+        renderEmptyAgenda('Não foi possível consultar a agenda agora.');
       }
     }
 
@@ -208,18 +281,17 @@ export const notesModule = {
       cur.body = editor.value;
       cur.title = (editor.value.split(/\r?\n/)[0] || 'Nota').replace(/^#+\s*/, '').slice(0, 22) || 'Nota';
       cur.updatedAt = Date.now();
+      updateStats(editor.value);
       saveNotes(notes);
       renderSafeMarkdown(preview, cur.body);
     });
 
-    newNoteBtn.addEventListener('click', () => addNote('# Nova Nota\n- '));
-    previewBtn.addEventListener('click', () => {
-      previewMode = !previewMode;
-      editor.hidden = previewMode;
-      preview.hidden = !previewMode;
-      previewBtn.textContent = previewMode ? 'editar' : 'visualizar';
-      if (previewMode) renderSafeMarkdown(preview, editor.value);
+    newNoteBtn.addEventListener('click', () => {
+      setPreviewMode(false);
+      addNote('# Nova Nota\n- ');
     });
+    editModeBtn.addEventListener('click', () => setPreviewMode(false));
+    previewModeBtn.addEventListener('click', () => setPreviewMode(true));
     sendNoteBtn.addEventListener('click', () => {
       const txt = editor.value.trim();
       if (txt && ctx?.sendCommand) ctx.sendCommand(`Anote isto: ${txt}`);

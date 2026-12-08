@@ -127,7 +127,7 @@ def test_doctor_07_dados_inacessiveis(tmp_path: Path, monkeypatch, capsys):
     ret = launcher._doctor(tmp_path)
     captured = capsys.readouterr().out
     assert ret != 0
-    assert "XX  Dados            memória e histórico" in captured
+    assert "--  Dados            será criado no primeiro uso" in captured
 
 
 def test_doctor_08_configuracoes_ausentes(tmp_path: Path, monkeypatch, capsys):
@@ -136,11 +136,12 @@ def test_doctor_08_configuracoes_ausentes(tmp_path: Path, monkeypatch, capsys):
     (tmp_path / ".env").unlink()
     # Isolar de %APPDATA%
     monkeypatch.setenv("APPDATA", str(tmp_path / "inexistente"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "inexistente"))
 
     ret = launcher._doctor(tmp_path)
     captured = capsys.readouterr().out
     assert ret != 0
-    assert "XX  .env             chaves de IA" in captured
+    assert "--  Credenciais      pendente onboarding gráfico" in captured
 
 
 def test_doctor_09_seguranca_sem_vazamento_de_segredos(capsys):

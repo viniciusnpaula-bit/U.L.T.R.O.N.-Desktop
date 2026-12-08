@@ -43,6 +43,7 @@ ALLOWED_COMMANDS = frozenset({
     "PC_RUN_SKILL",
     "PC_SYNC_MOBILE_SKILLS",
     "PC_SYNC_UNLOCKS",
+    "SYNC_UNLOCKS",
     "PC_EXEC_TOOL",
     "PC_TASKS",
     "PC_TASK_STATUS",
@@ -59,6 +60,7 @@ _READ_ONLY_DURING_STOP = frozenset({
     "PC_TASK_STATUS",
     "PC_LIST_SKILLS",
     "PC_SYNC_UNLOCKS",
+    "SYNC_UNLOCKS",
 })
 
 MAX_CLIPBOARD_CHARS = 32768
@@ -244,6 +246,45 @@ class MobileCommandDispatcher:
         self._lock_workstation = lock_workstation or _default_lock_workstation
         self._get_version = get_version or desktop_api._obter_versao
 
+    def _autorizar_mobile(
+        self,
+        device_id: str,
+        operacao: str,
+        risco: str,
+        na_allowlist: bool,
+        resumo: str,
+        args: dict,
+    ) -> None:
+        bloqueado = any(isinstance(v, str) and seguranca.comando_bloqueado(v) for v in (args or {}).values())
+        cls = seguranca.Classificacao(
+            risco,
+            operacao,
+            na_allowlist and not bloqueado,
+            negar="blocked_command" if bloqueado else "",
+            resumo=resumo,
+        )
+        confirmar_cb = None
+        if self.runtime is not None and hasattr(self.runtime, "_confirmar"):
+            confirmar_cb = lambda msg, pedido: self.runtime._confirmar(msg, pedido)
+        ok, motivo = seguranca.exigir_autorizacao(
+            cls,
+            operacao,
+            args if isinstance(args, dict) else {},
+            confirmar=confirmar_cb,
+            origem="mobile",
+        )
+        if not ok:
+            seguranca.log_seg(
+                "mobile",
+                operacao,
+                risco,
+                seguranca.DENY,
+                motivo or "security_policy_denied",
+                args,
+                usuario=device_id,
+            )
+            raise CommandError(403, "action_denied", f"Ação bloqueada pela política de segurança: {operacao}.")
+
     def dispatch(
         self,
         device_id: str,
@@ -317,7 +358,7 @@ class MobileCommandDispatcher:
             return self._handle_run_skill(device_id, args)
         if cmd == "PC_SYNC_MOBILE_SKILLS":
             return self._handle_sync_mobile_skills(device_id, args)
-        if cmd == "PC_SYNC_UNLOCKS":
+        if cmd in {"PC_SYNC_UNLOCKS", "SYNC_UNLOCKS"}:
             return self._handle_sync_unlocks(device_id, args)
         if cmd == "PC_EXEC_TOOL":
             return self._handle_exec_tool(device_id, args, client_ip=client_ip, local_ip=local_ip)
@@ -994,6 +1035,14 @@ class MobileCommandDispatcher:
             raise CommandError(400, "invalid_power_plan", f"Plano de energia inválido: {plan_raw}")
 
         modo, esquema = escolha
+        self._autorizar_mobile(
+            device_id,
+            "mobile.power_plan",
+            seguranca.MEDIO,
+            True,
+            f"alterar plano de energia para '{modo}'",
+            {"modo": modo, "esquema": esquema},
+        )
         res = processos_ops.gerenciar_plano_energia(modo=modo, esquema=esquema)
         seguranca.log_seg(
             "mobile", "PC_POWER_PLAN", seguranca.BAIXO, "EXECUTED", modo,
@@ -1062,6 +1111,15 @@ class MobileCommandDispatcher:
         if len(target) > _MAX_APP_LEN or any(ch in _SHELL_META_CHARS for ch in target):
             raise CommandError(400, "invalid_target", "Alvo inválido para encerramento de travados.")
         simulate = bool(args.get("simulate", False))
+        if not simulate:
+            self._autorizar_mobile(
+                device_id,
+                "mobile.kill_frozen",
+                seguranca.MEDIO,
+                True,
+                f"encerrar processos travados ({target or 'todos'})",
+                {"target": target},
+            )
         res = processos_ops.encerrar_processos_travados(matar=not simulate, alvo=target)
         seguranca.log_seg(
             "mobile", "PC_KILL_FROZEN", seguranca.MEDIO, "EXECUTED", "ok",
@@ -1076,6 +1134,18 @@ class MobileCommandDispatcher:
         for campo, val in (("origem", origem), ("destino", destino)):
             if val and (".." in val or "\x00" in val or any(ch in _SHELL_META_CHARS for ch in val)):
                 raise CommandError(400, "invalid_backup_path", f"Caminho inválido para '{campo}'.")
+        import ferramentas
+        for campo, val in (("origem", origem), ("destino", destino)):
+            if val and ferramentas._protegido(val):
+                raise CommandError(403, "protected_path", f"Caminho protegido para '{campo}'.")
+        self._autorizar_mobile(
+            device_id,
+            "mobile.backup",
+            seguranca.MEDIO,
+            True,
+            "executar backup incremental",
+            {"origem": origem, "destino": destino},
+        )
         res = disco_ops.executar_backup_incremental(origem=origem, destino=destino)
         seguranca.log_seg(
             "mobile", "PC_BACKUP", seguranca.MEDIO, "EXECUTED",
@@ -1089,6 +1159,16 @@ class MobileCommandDispatcher:
         if scope not in {"all", "temp", "cache", "simulate"}:
             raise CommandError(400, "invalid_clean_scope", f"Escopo de limpeza inválido: {scope}")
         execute = bool(args.get("execute", scope != "simulate"))
+        if execute:
+            alto = scope == "all"
+            self._autorizar_mobile(
+                device_id,
+                f"mobile.clean_disk.{scope}",
+                seguranca.ALTO if alto else seguranca.MEDIO,
+                not alto,
+                f"limpar disco no escopo '{scope}'",
+                {"scope": scope, "execute": execute},
+            )
         res = disco_ops.limpar_disco(
             executar=execute,
             incluir_docker=(scope == "all"),
@@ -1107,6 +1187,16 @@ class MobileCommandDispatcher:
         drive = str(args.get("drive") or args.get("unidade") or "").strip()
         if drive and not re.fullmatch(r"[A-Za-z]:?\\?", drive):
             raise CommandError(400, "invalid_drive", "Unidade USB inválida (ex: 'E' ou 'E:').")
+        if drive and drive[0].upper() == "C":
+            raise CommandError(403, "protected_drive", "Unidade do sistema não pode ser ejetada.")
+        self._autorizar_mobile(
+            device_id,
+            "mobile.eject_usb",
+            seguranca.MEDIO,
+            True,
+            f"ejetar unidade USB '{drive or 'ociosa'}'",
+            {"drive": drive},
+        )
         res = disco_ops.ejetar_usb_ocioso(unidade=drive)
         seguranca.log_seg(
             "mobile", "PC_EJECT_USB", seguranca.MEDIO, "EXECUTED",
@@ -1232,6 +1322,14 @@ class MobileCommandDispatcher:
             raise CommandError(400, "invalid_tool_params", "Parâmetro 'params' deve ser um objeto.")
 
         if tool == "create_mini_app":
+            self._autorizar_mobile(
+                device_id,
+                "mobile.create_mini_app",
+                seguranca.MEDIO,
+                True,
+                f"criar mini-app '{str(params.get('title') or 'Mini-App')[:60]}'",
+                params,
+            )
             import mini_app_sandbox
             import mobile_pairing
 

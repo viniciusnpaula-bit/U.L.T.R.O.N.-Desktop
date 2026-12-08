@@ -1,6 +1,6 @@
 {
   "name": "ultron-desktop",
-  "version": "3.1.0",
+  "version": "3.5.0",
   "description": "U.L.T.R.O.N. Desktop para Windows — interface nativa baseada na camada web do ULTRON",
   "main": "main.js",
   "author": "U.L.T.R.O.N.",
@@ -8,7 +8,8 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test --test-concurrency=1 test/*.test.js site/test/*.mjs",
-    "dist": "electron-builder --win nsis portable",
+    "build": "electron-builder --win dir",
+    "dist": "electron-builder --win dir",
     "pack": "electron-builder --dir"
   },
   "devDependencies": {
@@ -28,6 +29,7 @@
     },
     "files": [
       "main.js",
+      "ipc-guard.js",
       "preload.js",
       "mini-preload.js",
       "api.js",
@@ -65,6 +67,7 @@
       "site/src/adaptive-stage.js",
       "site/src/sfx-player.js",
       "site/src/stage-modules/index.js",
+      "site/src/stage-modules/svg-icons.js",
       "site/src/stage-modules/profile-adapter.js",
       "site/src/stage-modules/text-effects.js",
       "site/src/stage-modules/graph-module.js",
@@ -74,18 +77,23 @@
       "site/src/stage-modules/media-module.js",
       "site/src/skills.js",
       "site/src/unlock.js",
+      "site/src/onboarding.js",
       "site/src/boot-screen.js",
       "site/src/personalidade-painel.js",
       "site/src/memoria-painel.js",
       "site/src/bloco12-painel.js",
       "site/src/palco-noticias.js",
+      "site/src/palco-visual.js",
       "site/zoom-lock.js"
+    ],
+    "electronLanguages": [
+      "pt-BR",
+      "en-US"
     ],
     "win": {
       "icon": "assets/ULTRON.ico",
       "target": [
-        "nsis",
-        "portable"
+        "dir"
       ],
       "artifactName": "ULTRON-Desktop-${version}-Setup.${ext}"
     },

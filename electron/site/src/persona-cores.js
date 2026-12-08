@@ -433,39 +433,18 @@ function buildHudGimbalGeometry(radius, segmentsCount, tickCount) {
 }
 
 // Malhas pré-computadas uma única vez
-const ULTRON_MAIN_MESH = buildIcosahedron(1.48, 1);
-const ULTRON_GHOST_MESH = buildIcosahedron(2.02, 1);
-const ULTRON_IRIS_FACETS = (() => {
-  const vertices = [];
-  const edges = [];
-  const blades = 12;
-  const rInner = 0.62;
-  const rMid = 0.94;
-  const rOuter = 1.18;
-  for (let i = 0; i < blades; i++) {
-    const a0 = (i / blades) * Math.PI * 2;
-    const a1 = ((i + 0.52) / blades) * Math.PI * 2;
-    const a2 = ((i + 1) / blades) * Math.PI * 2;
-    const base = vertices.length;
-    vertices.push(
-      [Math.cos(a0) * rInner, Math.sin(a0) * rInner, 0],
-      [Math.cos(a1) * rMid, Math.sin(a1) * rMid, 0.08],
-      [Math.cos(a2) * rInner, Math.sin(a2) * rInner, 0],
-      [Math.cos(a1) * rOuter, Math.sin(a1) * rOuter, -0.06],
-    );
-    edges.push([base, base + 1], [base + 1, base + 2], [base + 1, base + 3], [base, base + 3]);
-  }
-  return { vertices, edges };
-})();
-const ULTRON_IRIS_FILAMENTS = [
-  drawEllipsePoints(0.74, 0.74, 0, Math.PI * 2, 48),
-  drawEllipsePoints(1.06, 1.06, 0, Math.PI * 2, 56),
-];
-const ULTRON_RINGS = [
-  { pts: drawEllipsePoints(2.38, 2.24, 0, Math.PI * 2, 72), tiltX: 0.78, tiltY: 0.35, tiltZ: 0.42, speed: 0.48, opacity: 0.42, colorIdx: 0 },
-  { pts: drawEllipsePoints(2.62, 2.48, 0, Math.PI * 2, 72), tiltX: -0.95, tiltY: 0.62, tiltZ: -0.28, speed: -0.34, opacity: 0.34, colorIdx: 1 },
-  { pts: drawEllipsePoints(2.86, 2.74, 0, Math.PI * 2, 72), tiltX: 1.24, tiltY: -0.45, tiltZ: 0.72, speed: 0.25, opacity: 0.26, colorIdx: 2 },
-  { pts: drawEllipsePoints(2.15, 2.08, 0, Math.PI * 2, 72), tiltX: -0.48, tiltY: -0.92, tiltZ: 1.05, speed: -0.58, opacity: 0.35, colorIdx: 3 },
+const ULTRON_CORE_PRISM = buildOctahedronCrystal(0.56, 0.86, 1.08, 0.86);
+const ULTRON_INNER_CAGE = buildIcosahedron(0.94, 0);
+const ULTRON_MAIN_MESH = buildIcosahedron(1.36, 1);
+const ULTRON_APERTURE_ARCS = Array.from({ length: 6 }, (_, i) => {
+  const step = (Math.PI * 2) / 6;
+  const start = i * step + 0.11;
+  const end = (i + 1) * step - 0.11;
+  return drawEllipsePoints(0.74, 0.74, start, end, 14);
+});
+const ULTRON_COLLARS = [
+  buildHudGimbalGeometry(1.60, 3, 36),
+  buildHudGimbalGeometry(1.78, 4, 48),
 ];
 
 const JARVIS_INNER_SPHERE = buildSphereWire(0.76, 8, 12);
@@ -527,63 +506,135 @@ function renderUltron3D(ctx, cx, cy, focalPx, camZ, time, spin, energy, pulseBoo
   const midRgb = hexToRgb(spec.coreMid);
   const outerRgb = hexToRgb(spec.coreOuter);
   const vertexRgb = hexToRgb(spec.vertexColor);
-  const axisRgb = hexToRgb(spec.axisColor);
+  const steelRgb = [191, 199, 206];
+  const obsidianRgb = [14, 10, 14];
 
   const pulseWave =
-    Math.sin(time * 2.4) * 0.55 +
-    Math.sin(time * 5.7) * 0.30 +
-    Math.cos(time * 9.8) * 0.15;
-  const coreScale = 1 + pulseWave * 0.14 + pulseBoost * 0.28;
+    Math.sin(time * 2.1) * 0.58 +
+    Math.sin(time * 4.9) * 0.28 +
+    Math.cos(time * 8.4) * 0.14;
+  const coreScale = 1 + pulseWave * 0.08 + pulseBoost * 0.18;
 
-  // Halo central equilibrado (sem estouro de branco)
+  // Aura atmosférica controlada + brasa central contida (sem estouro branco)
   const unitPx = focalPx / camZ;
-  const r1 = unitPx * 0.58 * coreScale;
-  const r2 = unitPx * 1.48 * (1 + pulseWave * 0.10 + pulseBoost * 0.25);
-  drawGlowSprite(ctx, cx, cy, r1, r1, innerRgb, midRgb, outerRgb, 0.78);
-  drawGlowSprite(ctx, cx, cy, r2, r2, primaryRgb, outerRgb, outerRgb, 0.30);
+  const rAura = unitPx * 1.38 * coreScale;
+  const rEmber = unitPx * 0.42 * coreScale;
+  const rSpec = unitPx * 0.16 * coreScale;
+  drawGlowSprite(ctx, cx, cy, rAura, rAura, primaryRgb, outerRgb, outerRgb, 0.22);
+  drawGlowSprite(ctx, cx, cy, rEmber, rEmber, midRgb, primaryRgb, outerRgb, 0.54);
+  drawGlowSprite(ctx, cx, cy, rSpec, rSpec, innerRgb, midRgb, outerRgb, 0.36);
 
-  // Micro-glitch sutil apenas em picos altos de energia
-  const glitchSlot = Math.floor(time * 9.5);
-  const glitchWindow = Math.sin(time * 3.8 + glitchSlot * 0.15) > 0.86 || energy > 0.92;
-  const glitchActive = !compact && glitchWindow && (glitchSlot % 4 === 0);
+  // Micro-glitch ultradiscreto apenas em picos extremos de energia
+  const glitchSlot = Math.floor(time * 8.5);
+  const glitchWindow = energy > 0.94 && Math.sin(time * 3.4 + glitchSlot * 0.17) > 0.88;
+  const glitchActive = !compact && glitchWindow && (glitchSlot % 5 === 0);
 
-  // Íris multifacetada de filamentos carmesim (abertura dinâmica com energia)
-  const irisAperture = 0.88 + clamp(energy, 0, 1.2) * 0.22 + pulseBoost * 0.16;
-  const irisLayers = [
-    { scalar: irisAperture, rx: 0.12, ry: 0.08, rz: spin * 0.52 },
+  // 1. Prisma reator interno em obsidiana translúcida + arestas vivas
+  const prismScale = 0.90 + clamp(energy, 0, 1.2) * 0.10 + pulseBoost * 0.12;
+  const prismLayers = [
+    { scalar: prismScale, rx: -spin * 0.40, ry: -spin * 0.66, rz: spin * 0.16 },
     camLayer,
   ];
+  const projPrism = new Array(ULTRON_CORE_PRISM.vertices.length);
+  for (let i = 0; i < ULTRON_CORE_PRISM.vertices.length; i++) {
+    projPrism[i] = project3D(composeTransform(ULTRON_CORE_PRISM.vertices[i], prismLayers), cx, cy, focalPx, camZ);
+  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+  for (let i = 0; i < ULTRON_CORE_PRISM.faces.length; i++) {
+    const [a, b, c] = ULTRON_CORE_PRISM.faces[i];
+    const pa = projPrism[a], pb = projPrism[b], pc = projPrism[c];
+    if ((pa.z + pb.z + pc.z) / 3 >= 0) {
+      ctx.beginPath();
+      ctx.moveTo(pa.x, pa.y);
+      ctx.lineTo(pb.x, pb.y);
+      ctx.lineTo(pc.x, pc.y);
+      ctx.closePath();
+      ctx.fillStyle = rgba(obsidianRgb, 0.42);
+      ctx.fill();
+      ctx.fillStyle = rgba(primaryRgb, 0.18);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
   drawProjectedSegments(
     ctx,
-    ULTRON_IRIS_FACETS,
-    irisLayers,
+    ULTRON_CORE_PRISM,
+    prismLayers,
     cx,
     cy,
     focalPx,
     camZ,
-    secondaryRgb,
-    Math.max(0.65, 0.9 * scalePx),
-    compact ? 0.44 : 0.62,
+    midRgb,
+    Math.max(0.7, 0.98 * scalePx),
+    compact ? 0.50 : 0.58,
   );
-  for (let f = 0; f < ULTRON_IRIS_FILAMENTS.length; f++) {
+
+  // 2. Jaula estrutural interna em contra-rotação
+  const innerLayers = [
+    { rx: -spin * 0.18, ry: -spin * 0.34, rz: 0.24 },
+    camLayer,
+  ];
+  const projInner = new Array(ULTRON_INNER_CAGE.vertices.length);
+  for (let i = 0; i < ULTRON_INNER_CAGE.vertices.length; i++) {
+    projInner[i] = project3D(composeTransform(ULTRON_INNER_CAGE.vertices[i], innerLayers), cx, cy, focalPx, camZ);
+  }
+  const innerLw = Math.max(0.55, 0.78 * scalePx);
+  ctx.strokeStyle = rgba(secondaryRgb, 0.14);
+  ctx.lineWidth = Math.max(0.45, innerLw * 0.75);
+  ctx.beginPath();
+  for (let i = 0; i < ULTRON_INNER_CAGE.edges.length; i++) {
+    const [a, b] = ULTRON_INNER_CAGE.edges[i];
+    if ((projInner[a].z + projInner[b].z) * 0.5 < 0) {
+      ctx.moveTo(projInner[a].x, projInner[a].y);
+      ctx.lineTo(projInner[b].x, projInner[b].y);
+    }
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = rgba(midRgb, compact ? 0.32 : 0.38);
+  ctx.lineWidth = innerLw;
+  ctx.beginPath();
+  for (let i = 0; i < ULTRON_INNER_CAGE.edges.length; i++) {
+    const [a, b] = ULTRON_INNER_CAGE.edges[i];
+    if ((projInner[a].z + projInner[b].z) * 0.5 >= 0) {
+      ctx.moveTo(projInner[a].x, projInner[a].y);
+      ctx.lineTo(projInner[b].x, projInner[b].y);
+    }
+  }
+  ctx.stroke();
+
+  if (!compact) {
+    ctx.strokeStyle = rgba(steelRgb, 0.18);
+    ctx.lineWidth = Math.max(0.4, innerLw * 0.55);
+    ctx.stroke();
+  }
+
+  // 3. Anel obturador de 6 lâminas de precisão
+  const aperture = 0.92 + clamp(energy, 0, 1.2) * 0.14 + pulseBoost * 0.12;
+  const apertureLayers = [
+    { scalar: aperture, rx: 0.18, ry: -0.10, rz: spin * 0.42 },
+    camLayer,
+  ];
+  for (let i = 0; i < ULTRON_APERTURE_ARCS.length; i++) {
     draw3DCurve(
       ctx,
-      ULTRON_IRIS_FILAMENTS[f],
-      [{ scalar: irisAperture * (f === 0 ? 0.96 : 1.04), rz: (f === 0 ? 1 : -1) * spin * 0.4 }, camLayer],
+      ULTRON_APERTURE_ARCS[i],
+      apertureLayers,
       cx,
       cy,
       focalPx,
       camZ,
-      f === 0 ? innerRgb : primaryRgb,
-      Math.max(0.55, 0.8 * scalePx),
-      compact ? 0.36 : 0.48,
-      true,
+      midRgb,
+      Math.max(0.75, 1.02 * scalePx),
+      compact ? 0.36 : 0.52,
+      false,
     );
   }
 
-  // Poliedro geodésico com profundidade traseira/frontal
+  // 4. Exoesqueleto geodésico principal com 3 faixas de profundidade + brilho titânio frontal
   const mainLayers = [
-    { rx: spin * 0.22, ry: spin * 0.44, rz: spin * 0.08 },
+    { rx: spin * 0.16, ry: spin * 0.34, rz: spin * 0.06 },
     camLayer,
   ];
   const projMain = new Array(ULTRON_MAIN_MESH.vertices.length);
@@ -591,30 +642,44 @@ function renderUltron3D(ctx, cx, cy, focalPx, camZ, time, spin, energy, pulseBoo
     let v = ULTRON_MAIN_MESH.vertices[i];
     if (glitchActive) {
       const hash = Math.sin((i + 1) * 12.9898 + glitchSlot * 78.233) * 43758.5453;
-      const jitter = 1 + ((hash - Math.floor(hash)) - 0.5) * 0.045;
+      const jitter = 1 + ((hash - Math.floor(hash)) - 0.5) * 0.024;
       v = [v[0] * jitter, v[1] * jitter, v[2] * jitter];
     }
     projMain[i] = project3D(composeTransform(v, mainLayers), cx, cy, focalPx, camZ);
   }
-  const mainLw = Math.max(0.75, 1.05 * scalePx);
-  ctx.strokeStyle = rgba(primaryRgb, 0.22);
-  ctx.lineWidth = Math.max(0.5, mainLw * 0.8);
+  const mainLw = Math.max(0.72, 1.02 * scalePx);
+
+  ctx.strokeStyle = rgba(secondaryRgb, 0.15);
+  ctx.lineWidth = Math.max(0.45, mainLw * 0.72);
   ctx.beginPath();
   for (let i = 0; i < ULTRON_MAIN_MESH.edges.length; i++) {
     const [a, b] = ULTRON_MAIN_MESH.edges[i];
-    if ((projMain[a].z + projMain[b].z) * 0.5 < 0) {
+    if ((projMain[a].z + projMain[b].z) * 0.5 < -0.15) {
       ctx.moveTo(projMain[a].x, projMain[a].y);
       ctx.lineTo(projMain[b].x, projMain[b].y);
     }
   }
   ctx.stroke();
 
-  ctx.strokeStyle = rgba(primaryRgb, 0.72);
-  ctx.lineWidth = mainLw;
+  ctx.strokeStyle = rgba(primaryRgb, 0.48);
+  ctx.lineWidth = Math.max(0.6, mainLw * 0.96);
   ctx.beginPath();
   for (let i = 0; i < ULTRON_MAIN_MESH.edges.length; i++) {
     const [a, b] = ULTRON_MAIN_MESH.edges[i];
-    if ((projMain[a].z + projMain[b].z) * 0.5 >= 0) {
+    const zMid = (projMain[a].z + projMain[b].z) * 0.5;
+    if (zMid >= -0.15 && zMid < 0.52) {
+      ctx.moveTo(projMain[a].x, projMain[a].y);
+      ctx.lineTo(projMain[b].x, projMain[b].y);
+    }
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = rgba(midRgb, 0.84);
+  ctx.lineWidth = mainLw * 1.18;
+  ctx.beginPath();
+  for (let i = 0; i < ULTRON_MAIN_MESH.edges.length; i++) {
+    const [a, b] = ULTRON_MAIN_MESH.edges[i];
+    if ((projMain[a].z + projMain[b].z) * 0.5 >= 0.52) {
       ctx.moveTo(projMain[a].x, projMain[a].y);
       ctx.lineTo(projMain[b].x, projMain[b].y);
     }
@@ -622,66 +687,93 @@ function renderUltron3D(ctx, cx, cy, focalPx, camZ, time, spin, energy, pulseBoo
   ctx.stroke();
 
   if (!compact) {
-    const dotR = Math.max(1.8, 2.3 * scalePx);
-    for (let i = 0; i < projMain.length; i++) {
-      const depth = clamp((projMain[i].z + 1.5) / 3.0, 0.22, 1.0);
-      drawVertexDot(ctx, projMain[i].x, projMain[i].y, dotR, vertexRgb, 0.85, depth);
-    }
+    ctx.strokeStyle = rgba(steelRgb, 0.20);
+    ctx.lineWidth = Math.max(0.45, mainLw * 0.62);
+    ctx.stroke();
 
-    // Camada fantasma externa discreta
-    const ghostLayers = [
-      { rx: -spin * 0.14, ry: -spin * 0.28, rz: 0 },
-      camLayer,
-    ];
-    drawProjectedSegments(ctx, ULTRON_GHOST_MESH, ghostLayers, cx, cy, focalPx, camZ, secondaryRgb, Math.max(0.5, 0.7 * scalePx), 0.12);
+    const dotR = Math.max(1.9, 2.5 * scalePx);
+    for (let i = 0; i < 12 && i < projMain.length; i++) {
+      const depth = clamp((projMain[i].z + 1.36) / 2.72, 0.24, 1.0);
+      drawVertexDot(ctx, projMain[i].x, projMain[i].y, dotR, vertexRgb, 0.88, depth);
+    }
   }
 
-  // Anéis orbitais inclinados em 3D (2 no modo compacto, 4 completos na câmera)
-  const ringLimit = compact ? 2 : ULTRON_RINGS.length;
-  for (let i = 0; i < ringLimit; i++) {
-    const r = ULTRON_RINGS[i];
-    const rot = spin * r.speed * 0.68;
-    const axisIdx = i % 3;
-    const rx = axisIdx === 1 ? rot * 0.52 : axisIdx === 2 ? rot * 0.35 : 0;
-    const ry = axisIdx === 0 ? rot * 0.28 : axisIdx === 2 ? -rot * 0.65 : 0;
-    const rz = axisIdx === 0 ? rot : axisIdx === 1 ? -rot * 0.70 : 0;
-    const ringRgb = hexToRgb(spec.rings[r.colorIdx % spec.rings.length]);
+  // 5. Dois colares de contenção segmentados e precisos (substituindo os anéis largos soltos)
+  const collar0 = ULTRON_COLLARS[0];
+  const collar0Layers = [{ rx: 0.44, ry: -0.22, rz: 0.18 + spin * 0.26 }, camLayer];
+  for (let a = 0; a < collar0.mainArcs.length; a++) {
     draw3DCurve(
       ctx,
-      r.pts,
-      [{ rx, ry, rz }, { rx: r.tiltX, ry: r.tiltY, rz: r.tiltZ }, camLayer],
+      collar0.mainArcs[a],
+      collar0Layers,
       cx,
       cy,
       focalPx,
       camZ,
-      ringRgb,
-      Math.max(0.75, 1.0 * scalePx),
-      Math.min(0.30, r.opacity * 0.72),
-      true,
+      primaryRgb,
+      Math.max(0.8, 1.15 * scalePx),
+      compact ? 0.34 : 0.44,
+      false,
     );
   }
-
-  // Eixo luminoso delicado (omitido em ícones minúsculos)
   if (!compact) {
-    const axisZShake = glitchActive ? Math.sin(glitchSlot * 3.1) * 0.02 : 0;
-    const axisLayers = [
-      { rx: 0.12, ry: 0.08 + spin * 0.18, rz: 0.27 + axisZShake },
-      camLayer,
-    ];
-    const pTop = project3D(composeTransform([0, 2.35, 0], axisLayers), cx, cy, focalPx, camZ);
-    const pBot = project3D(composeTransform([0, -2.35, 0], axisLayers), cx, cy, focalPx, camZ);
-    const grad = ctx.createLinearGradient(pBot.x, pBot.y, pTop.x, pTop.y);
-    grad.addColorStop(0.0, rgba(axisRgb, 0.0));
-    grad.addColorStop(0.35, rgba(axisRgb, 0.18));
-    grad.addColorStop(0.50, rgba(innerRgb, 0.24));
-    grad.addColorStop(0.65, rgba(axisRgb, 0.18));
-    grad.addColorStop(1.0, rgba(axisRgb, 0.0));
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = Math.max(0.8, 0.95 * scalePx);
-    ctx.beginPath();
-    ctx.moveTo(pBot.x, pBot.y);
-    ctx.lineTo(pTop.x, pTop.y);
-    ctx.stroke();
+    for (let a = 0; a < collar0.outerArcs.length; a++) {
+      draw3DCurve(
+        ctx,
+        collar0.outerArcs[a],
+        collar0Layers,
+        cx,
+        cy,
+        focalPx,
+        camZ,
+        steelRgb,
+        Math.max(0.55, 0.72 * scalePx),
+        0.18,
+        false,
+      );
+    }
+    drawProjectedSegments(
+      ctx,
+      collar0.ticks,
+      collar0Layers,
+      cx,
+      cy,
+      focalPx,
+      camZ,
+      secondaryRgb,
+      Math.max(0.55, 0.72 * scalePx),
+      0.24,
+    );
+
+    const collar1 = ULTRON_COLLARS[1];
+    const collar1Layers = [{ rx: -0.36, ry: 0.34, rz: -0.26 - spin * 0.19 }, camLayer];
+    for (let a = 0; a < collar1.mainArcs.length; a++) {
+      draw3DCurve(
+        ctx,
+        collar1.mainArcs[a],
+        collar1Layers,
+        cx,
+        cy,
+        focalPx,
+        camZ,
+        secondaryRgb,
+        Math.max(0.7, 0.92 * scalePx),
+        0.30,
+        false,
+      );
+    }
+    drawProjectedSegments(
+      ctx,
+      collar1.ticks,
+      collar1Layers,
+      cx,
+      cy,
+      focalPx,
+      camZ,
+      steelRgb,
+      Math.max(0.5, 0.65 * scalePx),
+      0.14,
+    );
   }
 }
 

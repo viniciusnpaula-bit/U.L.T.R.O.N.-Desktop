@@ -127,6 +127,27 @@ class SynthesisProtocolTests(unittest.TestCase):
         self.assertEqual(res["data"]["activeProfile"], "visao")
         self.assertEqual(res["newly_unlocked"], ["visao"])
 
+    def test_alias_sync_unlocks_via_dispatcher_mobile(self):
+        unlocks_state.salvar({
+            "activeProfile": "ultron",
+            "unlocks": {"jarvis": False, "visao": False},
+            "lastSyncTimestamp": 1000,
+        })
+        dispatcher = mobile_commands.MobileCommandDispatcher(runtime=None)
+        res = dispatcher.dispatch(
+            "ultron-mobile-test",
+            "SYNC_UNLOCKS",
+            {
+                "activeProfile": "jarvis",
+                "unlocks": {"jarvis": True, "visao": False},
+                "lastSyncTimestamp": 1500,
+            },
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["data"]["unlocks"], {"jarvis": True, "visao": False})
+        self.assertEqual(res["data"]["activeProfile"], "jarvis")
+        self.assertEqual(res["newly_unlocked"], ["jarvis"])
+
     def test_rotas_desktop_api_synthesis(self):
         import urllib.request
 
@@ -146,14 +167,22 @@ class SynthesisProtocolTests(unittest.TestCase):
                 res = unlocks_state.processar_provocacao(text, emitir_evento=False)
                 return res or {"handled": False, "state": unlocks_state.carregar()}
 
+        import sessao
+        sessao.desbloquear("pin")
+        self.addCleanup(sessao.bloquear)
         token = "x" * 40
         rt = _FakeRuntime()
         server, base = desktop_api.create_server(rt, token, port=0)
         import threading
         th = threading.Thread(target=server.serve_forever, daemon=True)
         th.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
+
+        def _encerrar_server():
+            server.shutdown()
+            th.join(timeout=2.0)
+            server.server_close()
+
+        self.addCleanup(_encerrar_server)
 
         def call(route, method="GET", body=None):
             data = json.dumps(body).encode("utf-8") if body is not None else None

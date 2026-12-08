@@ -37,8 +37,18 @@
       "~/OneDrive/Desktop",
       "~/OneDrive/Documentos"
     ],
-    "operacoes": ["arquivo.criar", "pasta.criar", "arquivo.mover", "arquivo.compactar",
-                  "site.criar", "skill.criar", "skill.descartar"],
+    "operacoes": [
+      "arquivo.criar", "pasta.criar", "arquivo.mover", "arquivo.compactar",
+      "site.criar", "skill.criar", "skill.descartar",
+      "mobile.power_plan", "mobile.kill_frozen", "mobile.backup",
+      "mobile.clean_disk.temp", "mobile.clean_disk.cache",
+      "mobile.eject_usb", "mobile.create_mini_app",
+      "shelf.analyze", "shelf.obsidian", "shelf.mobile",
+      "sistema.keep_awake", "bloco1.config", "bloco2.config",
+      "mobile.md_sync.escrever", "memoria.fato.alterar",
+      "onboarding.provider.setup", "onboarding.pin.setup",
+      "conversa.limpar", "mobile.island.push", "microphone.select"
+    ],
     "teclas_seguras": ["playpause", "nexttrack", "prevtrack", "volumemute", "volumeup", "volumedown",
                        "up", "down", "left", "right", "pageup", "pagedown", "home", "end", "esc"],
     "comandos": ["ipconfig", "ping", "tasklist", "systeminfo", "whoami", "hostname",

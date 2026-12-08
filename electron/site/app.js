@@ -1,12 +1,14 @@
 import { RealTransport } from './src/real.js';
 import { criarOrbe, criarCampo, estadoDoOrbe, normalizarModo } from './src/orb.js';
 import { criarDesbloqueio } from './src/unlock.js';
+import { criarOnboarding } from './src/onboarding.js';
 import { criarTelaCarregamento } from './src/boot-screen.js';
 import { criarGerenciadorSkills } from './src/skills.js';
 import { criarPainelPersonalidade } from './src/personalidade-painel.js';
 import { criarPainelMemoria } from './src/memoria-painel.js';
 import { criarPainelBlocos } from './src/bloco12-painel.js';
 import { renderPalcoNoticias } from './src/palco-noticias.js';
+import { renderPalcoClima, renderPalcoPainel } from './src/palco-visual.js';
 import { criarPalcoAdaptativo } from './src/adaptive-stage.js';
 import { createSfxPlayer, SFX_EVENTS } from './src/sfx-player.js';
 import { resolveActiveProfile } from './src/stage-modules/profile-adapter.js';
@@ -95,7 +97,7 @@ function saveStoredSynthesis(next) {
 }
 const state = {
   connected: false, paused: false, history: [], commands: new Map(),
-  pending: null, status: {}, lastResponse: '',
+  pending: null, pendingDigest: null, status: {}, lastResponse: '',
   turns: [],          // bate-papo: {role, text, source, at}, últimas 15
   turnKeys: new Set(),
   writing: 0,         // turnos que vieram do campo de texto nesta sessão
@@ -834,6 +836,7 @@ function updateStatus(data) {
 /* ── confirmação de segurança ────────────────────────────────────────────── */
 function confirmation(event) {
   state.pending = event.request_id;
+  state.pendingDigest = event.data?.operation_digest || null;
   const data = event.data || {};
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
@@ -868,17 +871,23 @@ function confirmation(event) {
     pin.type = 'password';
     pin.autocomplete = 'off';
     pin.inputMode = 'numeric';
-    pin.maxLength = 128;
+    pin.maxLength = 64;
     pinLabel.append(pin);
     modal.append(pinLabel);
   }
 
   const answer = async approved => {
     approve.disabled = deny.disabled = true;
-    try { await transport.confirm(state.pending, approved, approved ? pin?.value : undefined); }
+    const pinValue = approved ? pin?.value : undefined;
+    if (pin) pin.value = '';
+    try { await transport.confirm(state.pending, approved, pinValue, state.pendingDigest || undefined); }
     catch (error) { toast(`Não foi possível registrar a confirmação: ${error.message}`); }
-    backdrop.remove();
-    state.pending = null;
+    finally {
+      if (pin) pin.value = '';
+      backdrop.remove();
+      state.pending = null;
+      state.pendingDigest = null;
+    }
   };
   deny.onclick = () => answer(false);
   approve.onclick = () => answer(true);
@@ -893,7 +902,7 @@ function confirmation(event) {
 }
 
 /* ── palco: vídeo, imagem, PDF, site, notícias ou texto no lugar do núcleo ─ */
-const PALCO_ROTULO = Object.freeze({ video: 'vídeo', imagem: 'imagem', pdf: 'PDF', site: 'site', texto: 'texto', noticias: 'notícias' });
+const PALCO_ROTULO = Object.freeze({ video: 'vídeo', imagem: 'imagem', pdf: 'PDF', site: 'site', texto: 'texto', noticias: 'notícias', clima: 'clima', painel: 'painel' });
 // Vídeo começa mudo (autoplay confiável e sem susto). Em player de outra origem
 // o som só liga recarregando sem o parâmetro de mudo, por isso o estado fixo.
 let palcoSomLigado = false;
@@ -1055,6 +1064,10 @@ function renderPalcoBackend(dados) {
           : '';
       },
     });
+  } else if (tipo === 'clima') {
+    renderPalcoClima({ corpo, dados });
+  } else if (tipo === 'painel') {
+    renderPalcoPainel({ corpo, dados });
   }
 
   $('palcoKind').textContent = PALCO_ROTULO[tipo] || 'palco';
@@ -1155,6 +1168,28 @@ function handleEvent(event) {
       updateStatus({ fullscreen_active: fs });
     }
   }
+  if (event.event === 'ISLAND_AI_STREAM') {
+    const st = event.data || {};
+    palcoAdaptativo?.onAiStream?.(st);
+    if (st.phase === 'delta' && typeof st.text === 'string' && st.text.trim()) {
+      const node = $('responseText');
+      if (node) node.textContent = st.text;
+    }
+  }
+  if (event.event === 'ISLAND_MEDIA_LIVE') {
+    const m = event.data || {};
+    state.status = {
+      ...state.status,
+      media_title: m.title || '',
+      media_artist: m.artist || '',
+      media_album: m.album || '',
+      media_cover: m.cover_data_url || '',
+      spotify_track: m.title || '',
+      spotify_artist: m.artist || '',
+      spotify_playing: Boolean(m.playing),
+    };
+    palcoAdaptativo?.onStatus?.(state.status);
+  }
   if (event.event === 'ISLAND_SYSTEM_BADGES') {
     const b = event.data || {};
     const patch = {};
@@ -1174,6 +1209,21 @@ function handleEvent(event) {
     const atividade = document.getElementById('activityText');
     if (atividade) atividade.textContent = message;
     toast(message);
+  }
+  if (event.event === 'ISLAND_NOTICES') {
+    const n = event.data || {};
+    if (!n.clear && n.source !== 'pc' && (n.message || n.title)) {
+      const prefix = n.title ? `${n.title}: ` : '';
+      toast(`${prefix}${n.message || ''}`.trim());
+    }
+  }
+  if (event.event === 'ISLAND_LIVE_ACTIVITY') {
+    const la = event.data || {};
+    state.status = {
+      ...state.status,
+      keep_awake: Boolean(la.keep_awake),
+      live_timers_count: Array.isArray(la.timers) ? la.timers.length : 0,
+    };
   }
   if (event.event === 'CONVERSATION_TURN') {
     const turno = event.data || {};
@@ -1998,7 +2048,7 @@ painelBlocos.vincularControles();
      2. baixar, conferir o SHA-256 e aplicar;
      3. se sobrar arquivo em uso, pedir o reinício (ou reiniciar na hora, se o
         usuário confirmar). O progresso aparece na própria barra.               */
-const updateUi = { job: null, timer: null, version: window.ultron?.version || '3.1.0', busy: false };
+const updateUi = { job: null, timer: null, version: window.ultron?.version || '3.5.0', busy: false };
 
 function updateLinha(texto, classe = '') {
   const alvo = $('updateState');
@@ -2116,7 +2166,7 @@ async function atualizarUltron() {
     }
     updateLinha(`versão ${info.latest_version} encontrada · baixando…`, 'warn');
     progresso(12);
-    await window.ultron.updateApply(true);
+    await window.ultron.updateApply(false);
     acompanharAtualizacao();
   } catch (error) {
     updateLinha(`falha na atualização (${error.message})`, 'err');
@@ -2496,6 +2546,7 @@ function selecionarModoQr(modo) {
 function atualizarPainelFirewall(fw) {
   const box = $('mobilePairFirewall');
   const txt = $('mobilePairFirewallText');
+  const cfgBtn = $('mobilePairConfigureFirewall');
   const btn = $('mobilePairCopyFirewall');
   if (!fw || fw.supported === false) {
     box.hidden = true;
@@ -2506,10 +2557,12 @@ function atualizarPainelFirewall(fw) {
   if (fw.configured) {
     box.dataset.ok = 'true';
     txt.textContent = `Firewall liberado (porta TCP ${fw.port || 8765})`;
+    if (cfgBtn) cfgBtn.hidden = true;
     btn.hidden = true;
   } else {
     box.dataset.ok = 'false';
     txt.textContent = `Se o celular não conectar, libere a porta TCP ${fw.port || 8765} no Firewall do Windows (PowerShell Admin).`;
+    if (cfgBtn) cfgBtn.hidden = false;
     btn.hidden = !mobilePairFirewallCmd;
   }
 }
@@ -2563,6 +2616,14 @@ async function abrirModalPareamento() {
       $('mobilePairStatus').textContent = dados?.message || 'Conecte o PC a uma rede Wi-Fi/Ethernet ou Tailscale para parear.';
       return;
     }
+    if (dados.configured === false || dados.paired === false) {
+      $('mobilePairRevoke').hidden = true;
+      $('mobilePairGenerate').textContent = 'gerar QR Code';
+      $('mobilePairStatus').textContent = 'Nenhum dispositivo pareado ainda. Clique em "gerar QR Code" para criar um pareamento seguro.';
+      atualizarPainelFirewall(dados.firewall);
+      atualizarBotaoParear({ configured: false });
+      return;
+    }
     if (!dados.pairing_uri || !dados.qr_data_uri) {
       $('mobilePairStatus').textContent = 'Nenhum IP alcançável (LAN ou Tailscale) encontrado.';
       return;
@@ -2587,6 +2648,21 @@ $('mobilePairCopyLink').onclick = async () => {
     toast('Não consegui copiar automaticamente. Abra os dados manuais.');
   }
 };
+if ($('mobilePairConfigureFirewall')) {
+  $('mobilePairConfigureFirewall').onclick = async () => {
+    const btn = $('mobilePairConfigureFirewall');
+    btn.disabled = true;
+    try {
+      const res = await transport.configureMobileFirewall();
+      if (res?.firewall) atualizarPainelFirewall(res.firewall);
+      toast(res?.ok ? 'Regra de Firewall do ULTRON Mobile configurada.' : 'Não foi possível liberar o firewall automaticamente.');
+    } catch (err) {
+      toast(err?.message || 'Configuração de firewall cancelada ou negada.');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
 $('mobilePairCopyFirewall').onclick = async () => {
   if (!mobilePairFirewallCmd) return;
   try {
@@ -2843,6 +2919,7 @@ palcoAdaptativo = criarPalcoAdaptativo({
       notes: quickNotes,
     };
   },
+  loadSkillsGraph: () => window.ultron?.skillsGraph?.(),
   loadAgenda: async () => {
     const [agR, lemR] = await Promise.allSettled([
       window.ultron?.agendaListar?.(),
@@ -2886,6 +2963,50 @@ window.addEventListener('beforeunload', () => {
   transport.disconnect();
 });
 
+const onboarding = criarOnboarding({
+  transport,
+  onDiagnosticModeChange: ativo => {
+    $('diagnosticBanner').hidden = !ativo;
+  },
+  onComplete: status => {
+    $('diagnosticBanner').hidden = !status?.diagnostic_mode;
+    carregarPosDesbloqueio();
+  },
+});
+
+$('diagnosticConfigureBtn').onclick = () => onboarding.open(null, 1);
+$('onboardingCloseBtn').onclick = () => onboarding.close();
+$('settingsReopenOnboarding').onclick = async () => {
+  try { await transport.onboardingReopen?.(); } catch {}
+  await onboarding.open(null, 0);
+};
+$('settingsPrimaryProvider').onchange = async ev => {
+  const prov = ev.target?.value;
+  if (!prov) return;
+  try {
+    await transport.onboardingSetProvider?.(prov, '', true);
+    $('settingsResult').textContent = `Provedor primário atualizado para ${prov}.`;
+  } catch (err) {
+    $('settingsResult').textContent = `Não foi possível trocar provedor: ${err?.message || 'erro'}`;
+  }
+};
+$('settingsPinSave').onclick = async () => {
+  const atual = $('settingsPinCurrent').value.trim();
+  const novo = $('settingsPinNew').value.trim();
+  if (novo.length < 6 || /\s/.test(novo)) {
+    $('settingsResult').textContent = 'O novo PIN deve ter ao menos 6 caracteres sem espaços.';
+    return;
+  }
+  try {
+    await transport.onboardingSetPin?.(novo, atual || undefined);
+    $('settingsPinCurrent').value = '';
+    $('settingsPinNew').value = '';
+    $('settingsResult').textContent = 'PIN atualizado com segurança no Cofre DPAPI.';
+  } catch (err) {
+    $('settingsResult').textContent = `Falha ao atualizar PIN: ${err?.message || 'verifique o PIN atual'}`;
+  }
+};
+
 (async () => {
   // AO ABRIR: a câmara aparece inteira; ajustes só quando forem pedidos.
   // A conexão com o núcleo chega depois e não deve segurar a interface vazia.
@@ -2894,6 +3015,18 @@ window.addEventListener('beforeunload', () => {
   try {
     await transport.connect();
     connection(true);
+    try {
+      const onb = await transport.onboardingStatus?.();
+      if (onb) {
+        $('diagnosticBanner').hidden = !onb.diagnostic_mode;
+        if (onb.primary_provider && $('settingsPrimaryProvider')) {
+          $('settingsPrimaryProvider').value = onb.primary_provider;
+        }
+        if (onb.completed === false) {
+          await onboarding.open(onb, 0);
+        }
+      }
+    } catch {}
     transport.mobilePairingStatus().then(atualizarBotaoParear).catch(() => {});
     if (transport.synthesisInfo) {
       transport.synthesisInfo().then(remote => {
@@ -2912,7 +3045,7 @@ window.addEventListener('beforeunload', () => {
     carregarHistorico();
   } catch (est) {
     if (est && typeof est.message === 'string') {
-      $('updateLine').textContent = 'Aguardando o núcleo local... (abra pelo atalho ULTRON Desktop)';
+      $('updateState').textContent = 'aguardando o núcleo local... (abra pelo atalho ULTRON Desktop)';
     }
   }
   // catch protegida pelo bloco externo; não quebra a inicialização

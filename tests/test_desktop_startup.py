@@ -95,12 +95,14 @@ class StartupHarness:
 
 
 class DesktopStartupTests(unittest.TestCase):
-    def test_missing_provider_key_stops_before_starting_any_service(self):
+    def test_missing_provider_key_enters_diagnostic_mode_without_fatal_error(self):
         harness = StartupHarness(keys={"gemini": "", "groq": ""})
         with harness.modules:
             result = desktop.main()
-        self.assertEqual(result, 1)
-        self.assertEqual(harness.events, ["showerror"])
+        self.assertEqual(result, 0)
+        self.assertNotIn("showerror", harness.events)
+        self.assertIn("runtime-start", harness.events)
+        self.assertIn("electron-start", harness.events)
 
     def test_desktop_starts_core_api_and_electron_then_cleans_up_once(self):
         harness = StartupHarness()

@@ -94,10 +94,6 @@ def main() -> int:
         _show_error("ULTRON Desktop", "Não consegui carregar a configuração. Execute ULTRON-Setup.exe e tente novamente.")
         return 1
 
-    if not any(config.CHAVES.values()):
-        _show_error("ULTRON Desktop", "Nenhuma chave de IA configurada. Edite o .env (veja .env.example) e abra o ULTRON novamente.")
-        return 1
-
     try:
         import main as core_main
         import seguranca
@@ -108,6 +104,12 @@ def main() -> int:
         _aviso("imports", erro)
         _show_error("ULTRON Desktop", "Faltam dependências do ULTRON. Execute ULTRON-Setup.exe e tente novamente.")
         return 1
+
+    if hasattr(core_main, "_instalar_crash_hook"):
+        try:
+            core_main._instalar_crash_hook()
+        except Exception:
+            pass
 
     if not core_main.instancia_unica():
         _show_error("ULTRON Desktop", "O ULTRON já está em execução.", info=True)
@@ -174,6 +176,17 @@ def main() -> int:
                 core_main.remover_atalhos()
             except Exception as erro:
                 _aviso("core.remover_atalhos", erro)
+        state_file = getattr(config, "ARQUIVO_RUNTIME_STATE", None)
+        if state_file is not None:
+            try:
+                Path(state_file).unlink(missing_ok=True)
+            except Exception:
+                pass
+        try:
+            if hasattr(core_main, "_encerramento_limpo"):
+                core_main._encerramento_limpo()
+        except Exception:
+            pass
 
     try:
         core_main.preparar_windows()
@@ -200,6 +213,34 @@ def main() -> int:
         scheduler_thread.start()
         token = secrets.token_urlsafe(32)
         server, api_url = create_server(runtime, token)
+        state_file = getattr(config, "ARQUIVO_RUNTIME_STATE", None)
+        if state_file is not None:
+            try:
+                import json as _json
+                import time as _time
+                sf = Path(state_file)
+                sf.parent.mkdir(parents=True, exist_ok=True)
+                actual_host, actual_port = server.server_address[:2]
+                tmp_sf = sf.with_suffix(".tmp")
+                tmp_sf.write_text(
+                    _json.dumps({"pid": os.getpid(), "host": str(actual_host), "port": int(actual_port), "started_at": _time.time()}),
+                    encoding="utf-8",
+                )
+                tmp_sf.replace(sf)
+            except Exception as erro:
+                _aviso("runtime_state", erro)
+        try:
+            pv = getattr(config, "DIR_DADOS", config.BASE / "dados") / "pending_verify.json"
+            if pv.is_file():
+                import json as _json
+                pv_data = _json.loads(pv.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(pv_data, dict):
+                    pv_data["verified"] = True
+                    tmp_pv = pv.with_suffix(".tmp")
+                    tmp_pv.write_text(_json.dumps(pv_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp_pv.replace(pv)
+        except Exception:
+            pass
         server_thread = threading.Thread(target=server.serve_forever,
                                          name="ultron-desktop-api", daemon=True)
         server_thread.start()
@@ -209,7 +250,8 @@ def main() -> int:
         if getattr(config, "MOBILE_ENABLED", False):
             try:
                 if hasattr(runtime, "ensure_mobile_server_running"):
-                    runtime.ensure_mobile_server_running()
+                    with seguranca.escopo_sistema("desktop_startup"):
+                        runtime.ensure_mobile_server_running()
                 else:
                     import mobile_api
                     import mobile_pairing

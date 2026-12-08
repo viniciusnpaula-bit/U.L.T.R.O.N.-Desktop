@@ -2,6 +2,7 @@ const http = require('node:http');
 
 const API_PREFIX = '/api/v1';
 const REQUEST_TIMEOUT_MS = 12000;
+const CONFIRMABLE_TIMEOUT_MS = 35000;
 const SSE_RECONNECT_BACKOFF_MS = Object.freeze([500, 1000, 2000, 5000]);
 const UNLOCK_TIMEOUT_MS = 70000;
 const MAX_COMMAND_LENGTH = 4000;
@@ -11,6 +12,15 @@ const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const TASK_ID_RE = /^[a-f0-9]{12}$/;
 const SKILL_ESTADOS = new Set(['ativo', 'obsoleto', 'arquivado']);
 const SAFE_CONFLICT_RE = /^(skill pendente não encontrada: [a-z0-9-]+|já existe skill com esse nome: [a-z0-9-]+|limite de \d+ skills ativas:.*|nome de skill inválido|fila de skills cheia:.*)$/i;
+const SAFE_DENY_REASONS = Object.freeze({
+  user_cancelled: 'Ação cancelada pelo usuário.',
+  no_confirmation_channel: 'Canal de confirmação indisponível.',
+  pin_invalid_or_missing: 'PIN inválido ou ausente.',
+  pin_locked_out: 'Muitas tentativas incorretas de PIN. Aguarde antes de tentar novamente.',
+  no_method_configured: 'Configure um PIN de segurança antes de executar ações críticas.',
+  session_locked: 'Sessão bloqueada. Desbloqueie para continuar.',
+  unknown_runtime_action: 'Operação não reconhecida pela política de segurança.',
+});
 
 function assertWorkflowId(id) {
   if (typeof id !== 'string' || !FLUXO_ID_RE.test(id)) {
@@ -133,6 +143,9 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
             typeof result.detail === 'string' && !result.detail.includes(token) &&
             SAFE_CONFLICT_RE.test(result.detail.trim())) {
           suffix = ` ${result.detail.trim().slice(0, 120)}`;
+        } else if (response.status === 403 && result && result.error === 'action_denied' &&
+                   typeof result.reason === 'string' && Object.hasOwn(SAFE_DENY_REASONS, result.reason)) {
+          suffix = ` ${SAFE_DENY_REASONS[result.reason]}`;
         }
         throw new Error(`A API local recusou a solicitação (${response.status}).${suffix}`);
       }
@@ -161,8 +174,8 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
     status: () => request('GET', '/status'),
     events: () => request('GET', '/events'),
     cofreStatus: () => request('GET', '/cofre'),
-    cofreGuardar: (nome, valor) => request('POST', '/cofre', { nome: String(nome), valor: String(valor) }),
-    cofreRemover: nome => request('POST', '/cofre/remover', { nome: String(nome) }),
+    cofreGuardar: (nome, valor) => request('POST', '/cofre', { nome: String(nome), valor: String(valor) }, CONFIRMABLE_TIMEOUT_MS),
+    cofreRemover: nome => request('POST', '/cofre/remover', { nome: String(nome) }, CONFIRMABLE_TIMEOUT_MS),
     cofreTestar: nome => request('POST', '/cofre/testar', { nome: String(nome) }),
     fatosListar: busca => {
       if (busca !== undefined && busca !== null && typeof busca !== 'string') {
@@ -174,8 +187,8 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
       const termo = typeof busca === 'string' ? busca.trim() : '';
       return request('GET', '/fatos' + (termo ? `?busca=${encodeURIComponent(termo)}` : ''));
     },
-    fatoCorrigir: (id, texto) => request('POST', '/fatos', { id, texto: String(texto || '') }),
-    fatoApagar: id => request('POST', '/fatos', { id }),
+    fatoCorrigir: (id, texto) => request('POST', '/fatos', { id, texto: String(texto || '') }, CONFIRMABLE_TIMEOUT_MS),
+    fatoApagar: id => request('POST', '/fatos', { id }, CONFIRMABLE_TIMEOUT_MS),
     lembreteCancelar: (numero, trecho) => request('POST', '/lembretes/cancelar',
       numero == null ? { trecho: String(trecho || '') } : { numero }),
     agendaListar: () => request('GET', '/agenda'),
@@ -193,7 +206,7 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
     skillsListar: async () => assertSkillsPayload(await request('GET', '/skills')),
     skillsAprovar: async nome => {
       const slug = assertSkillSlug(nome);
-      const result = assertPlainObject(await request('POST', '/skills/approve', { nome: slug }));
+      const result = assertPlainObject(await request('POST', '/skills/approve', { nome: slug }, CONFIRMABLE_TIMEOUT_MS));
       if (result.ok !== true || typeof result.slug !== 'string' || !SKILL_SLUG_RE.test(result.slug)) {
         throw new Error('Resposta inválida da API local.');
       }
@@ -201,7 +214,7 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
     },
     skillsDescartar: async nome => {
       const slug = assertSkillSlug(nome);
-      const result = assertPlainObject(await request('POST', '/skills/discard', { nome: slug }));
+      const result = assertPlainObject(await request('POST', '/skills/discard', { nome: slug }, CONFIRMABLE_TIMEOUT_MS));
       if (result.ok !== true) {
         throw new Error('Resposta inválida da API local.');
       }
@@ -230,9 +243,9 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
     synthesisProvoke: text => request('POST', '/synthesis/provoke', { text: String(text || '') }),
     updateInfo: () => request('GET', '/update'),
     updateCheck: () => request('GET', '/update/check'),
-    updateApply: restartAfter => request('POST', '/update/apply', { restart_after: restartAfter === true }),
-    updateLaunch: () => request('POST', '/update/launch', {}),
-    updateRollback: () => request('POST', '/update/rollback', {}),
+    updateApply: restartAfter => request('POST', '/update/apply', { restart_after: restartAfter === true }, CONFIRMABLE_TIMEOUT_MS),
+    updateLaunch: () => request('POST', '/update/launch', {}, CONFIRMABLE_TIMEOUT_MS),
+    updateRollback: () => request('POST', '/update/rollback', {}, CONFIRMABLE_TIMEOUT_MS),
     undoList: () => request('GET', '/undo'),
     command: text => {
       if (typeof text !== 'string' || !text.trim() || text.length > MAX_COMMAND_LENGTH) {
@@ -245,47 +258,50 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
       return request('POST', '/microphone', { paused });
     },
     conversation: () => request('GET', '/conversation'),
-    clearConversation: () => request('POST', '/conversation/clear', {}),
+    clearConversation: () => request('POST', '/conversation/clear', {}, CONFIRMABLE_TIMEOUT_MS),
     microphones: () => request('GET', '/microphones'),
     selectMicrophone: deviceId => {
       if (deviceId !== null && (typeof deviceId !== 'string' || deviceId.length > 512)) {
         throw new TypeError('Dispositivo de microfone inválido.');
       }
-      return request('POST', '/microphone/device', { device_id: deviceId });
+      return request('POST', '/microphone/device', { device_id: deviceId }, CONFIRMABLE_TIMEOUT_MS);
     },
-    confirmation: (requestId, approved, pin) => {
+    confirmation: (requestId, approved, pin, operationDigest) => {
       if (typeof requestId !== 'string' || !requestId || typeof approved !== 'boolean' ||
-          (pin !== undefined && typeof pin !== 'string')) {
+          (pin !== undefined && (typeof pin !== 'string' || pin.length > 64)) ||
+          (operationDigest !== undefined && operationDigest !== null && typeof operationDigest !== 'string')) {
         throw new TypeError('Resposta de confirmação inválida.');
       }
       const body = { request_id: requestId, approved };
       if (pin !== undefined) body.pin = pin;
+      if (typeof operationDigest === 'string' && operationDigest) body.operation_digest = operationDigest;
       return request('POST', '/confirmations', body);
     },
     emergencyStop: () => request('POST', '/emergency-stop', {}),
     setAutostart: enabled => {
       if (typeof enabled !== 'boolean') throw new TypeError('Valor de início automático inválido.');
-      return request('POST', '/autostart', { enabled });
+      return request('POST', '/autostart', { enabled }, CONFIRMABLE_TIMEOUT_MS);
     },
     palcoFechar: () => request('POST', '/palco/fechar', {}),
     shutdown: () => request('POST', '/shutdown', {}),
     bloco1Status: () => request('GET', '/bloco1'),
-    bloco1Salvar: config => request('POST', '/bloco1', config || {}),
-    bloco1Executar: (acao, params) => request('POST', '/bloco1/executar', { acao: String(acao), params: params || {} }),
+    bloco1Salvar: config => request('POST', '/bloco1', config || {}, CONFIRMABLE_TIMEOUT_MS),
+    bloco1Executar: (acao, params) => request('POST', '/bloco1/executar', { acao: String(acao), params: params || {} }, CONFIRMABLE_TIMEOUT_MS),
     bloco2Status: () => request('GET', '/bloco2'),
-    bloco2Salvar: config => request('POST', '/bloco2', config || {}),
-    bloco2Executar: (acao, params) => request('POST', '/bloco2/executar', { acao: String(acao), params: params || {} }),
+    bloco2Salvar: config => request('POST', '/bloco2', config || {}, CONFIRMABLE_TIMEOUT_MS),
+    bloco2Executar: (acao, params) => request('POST', '/bloco2/executar', { acao: String(acao), params: params || {} }, CONFIRMABLE_TIMEOUT_MS),
     mobilePairingQr: () => request('GET', '/mobile/pairing/qr'),
     mobilePairingStatus: () => request('GET', '/mobile/pairing'),
     mobilePairingRotate: (deviceId, killswitchSeparado) => {
       const payload = { killswitch_separado: killswitchSeparado === true };
       if (typeof deviceId === 'string' && deviceId.trim()) payload.device_id = deviceId.trim();
-      return request('POST', '/mobile/pairing/rotate', payload);
+      return request('POST', '/mobile/pairing/rotate', payload, CONFIRMABLE_TIMEOUT_MS);
     },
     mobilePairingRevoke: deviceId => {
       const payload = typeof deviceId === 'string' && deviceId.trim() ? { device_id: deviceId.trim() } : {};
-      return request('POST', '/mobile/pairing/revoke', payload);
+      return request('POST', '/mobile/pairing/revoke', payload, CONFIRMABLE_TIMEOUT_MS);
     },
+    configureMobileFirewall: () => request('POST', '/mobile/firewall', {}, CONFIRMABLE_TIMEOUT_MS),
     telemetrySubscribe: (action, opts = {}) => {
       if (action !== 'subscribe' && action !== 'unsubscribe') {
         throw new TypeError('Ação de telemetria inválida.');
@@ -310,6 +326,68 @@ function createApiClient({ baseUrl, token, fetchImpl = fetch, httpImpl = http })
       if (typeof opts.main_visible === 'boolean') payload.main_visible = opts.main_visible;
       if (Number.isInteger(opts.client_pid) && opts.client_pid > 0) payload.client_pid = opts.client_pid;
       return request('POST', '/island/visibility', payload);
+    },
+    audioMixer: () => request('GET', '/audio/mixer'),
+    setAudioMixer: (payload = {}) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.target !== 'string' || !payload.target.trim() || payload.target.length > 120) {
+        throw new TypeError('Alvo de áudio inválido.');
+      }
+      const body = { target: payload.target.trim() };
+      if (payload.volume !== undefined && payload.volume !== null) {
+        const vol = Math.round(Number(payload.volume));
+        if (!Number.isFinite(vol) || vol < 0 || vol > 100) throw new TypeError('Volume inválido.');
+        body.volume = vol;
+      }
+      if (payload.muted !== undefined && payload.muted !== null) {
+        if (typeof payload.muted !== 'boolean') throw new TypeError('Estado de mudo inválido.');
+        body.muted = payload.muted;
+      }
+      if (body.volume === undefined && body.muted === undefined) {
+        throw new TypeError('Informe volume ou mudo.');
+      }
+      return request('POST', '/audio/mixer', body);
+    },
+    mediaControl: action => {
+      if (action !== 'play_pause' && action !== 'next' && action !== 'previous') {
+        throw new TypeError('Ação de mídia inválida.');
+      }
+      return request('POST', '/media/control', { action });
+    },
+    mediaLyrics: () => request('GET', '/media/lyrics', undefined, 8000),
+    skillsGraph: () => request('GET', '/skills/graph', undefined, 8000),
+    onboardingStatus: () => request('GET', '/onboarding'),
+    onboardingSetProvider: (provider, apiKey = '', makePrimary = true) =>
+      request('POST', '/onboarding/provider', {
+        provider: String(provider || ''),
+        api_key: String(apiKey || ''),
+        make_primary: makePrimary !== false,
+      }, CONFIRMABLE_TIMEOUT_MS),
+    onboardingTestAi: provider =>
+      request('POST', '/onboarding/test-ai', provider ? { provider: String(provider) } : {}, 20000),
+    onboardingSetPin: (pin, currentPin) => {
+      const body = { pin: String(pin || '') };
+      if (currentPin !== undefined && currentPin !== null) body.current_pin = String(currentPin);
+      return request('POST', '/onboarding/pin', body, CONFIRMABLE_TIMEOUT_MS);
+    },
+    onboardingComplete: (diagnosticMode = false, skippedSteps = []) =>
+      request('POST', '/onboarding/complete', {
+        diagnostic_mode: diagnosticMode === true,
+        skipped_steps: Array.isArray(skippedSteps) ? skippedSteps.map(s => String(s)) : [],
+      }),
+    onboardingReopen: () => request('POST', '/onboarding/reopen', {}),
+    diagnosticsReport: () => request('GET', '/diagnostics'),
+    setKeepAwake: enabled => {
+      if (typeof enabled !== 'boolean') throw new TypeError('Estado de Keep-Awake inválido.');
+      return request('POST', '/system/keep-awake', { enabled }, CONFIRMABLE_TIMEOUT_MS);
+    },
+    shelfDrop: (action, paths) => {
+      if (action !== 'analyze' && action !== 'obsidian' && action !== 'mobile') {
+        throw new TypeError('Ação de shelf inválida.');
+      }
+      if (!Array.isArray(paths) || paths.length === 0 || paths.length > 5) {
+        throw new TypeError('Envie entre 1 e 5 arquivos para a Shelf.');
+      }
+      return request('POST', '/island/shelf', { action, paths }, CONFIRMABLE_TIMEOUT_MS);
     },
     openEventStream: ({
       onEvent = () => {},

@@ -18,23 +18,25 @@ jobs:
   testes:
     name: pytest + segurança (Windows)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Python
+      - name: Python 3.14
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14.10"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            tools/requirements-lock-win-py314.txt
+            requirements-dev.txt
 
-      - name: Instalar dependências
+      - name: Instalar dependências travadas
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install pytest
+          python -m pip install -r tools/requirements-lock-win-py314.txt --require-hashes --no-deps
+          python -m pip install -r requirements-dev.txt
 
       - name: Sintaxe (py_compile)
         run: python -m compileall -q .
@@ -43,4 +45,4 @@ jobs:
         run: python -m pytest tests -q --tb=short
 
       - name: Testes de segurança
-        run: python testes_seguranca.py
+        run: python -m unittest testes_seguranca

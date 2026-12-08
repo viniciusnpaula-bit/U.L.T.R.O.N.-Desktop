@@ -496,6 +496,25 @@ class BridgeProtocolWebSocketRpcTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["data"]["torchOn"], True)
 
+    def test_detectar_conflito_porta_loopback(self):
+        import socket as _socket
+
+        srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        porta = srv.getsockname()[1]
+        try:
+            conflito = mobile_api.detectar_conflito_porta_loopback(porta, "0.0.0.0")
+            self.assertIsNotNone(conflito)
+            self.assertTrue(conflito["loopback_occupied"])
+            self.assertEqual(conflito["env_override"], "ULTRON_MOBILE_PORT")
+            self.assertEqual(conflito["port"], porta)
+        finally:
+            srv.close()
+
+        self.assertIsNone(mobile_api.detectar_conflito_porta_loopback(0, "0.0.0.0"))
+        self.assertIsNone(mobile_api.detectar_conflito_porta_loopback(porta, "127.0.0.1"))
+
 
 if __name__ == "__main__":
     unittest.main()

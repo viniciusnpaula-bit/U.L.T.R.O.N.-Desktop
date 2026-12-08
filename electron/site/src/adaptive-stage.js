@@ -19,6 +19,7 @@ import {
 } from './core-ui/anti-collision-anchor.js';
 import { criarGradeReativa } from './reactive-grid.js';
 import { getStageModule, listStageModules } from './stage-modules/index.js';
+import { createSvgIcon } from './stage-modules/svg-icons.js';
 import { resolveActiveProfile } from './stage-modules/profile-adapter.js';
 import { SFX_EVENTS } from './sfx-player.js';
 
@@ -58,6 +59,15 @@ function el(tag, className, text) {
   return node;
 }
 
+function safeCoverUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  if (/^(?:data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+|https:\/\/\S+|ultron-palco:\/\/\S+)$/i.test(raw)) {
+    return raw;
+  }
+  return '';
+}
+
 export function criarPalcoAdaptativo(deps = {}) {
   const $ = deps.$ || (id => document.getElementById(id));
   const tabManager = createStageTabManager({ maxTabs: 8, maxHistory: 30 });
@@ -80,8 +90,99 @@ export function criarPalcoAdaptativo(deps = {}) {
   let autoCloseTimer = 0;
   let captureText = '';
   let captureUntil = 0;
+  let streamActive = false;
+  let streamText = '';
   let openPopover = null;
+  let sharedVolume = 50;
+  let sharedMuted = false;
+  let volDebounceTimer = 0;
   const commandHistory = [];
+
+  function stageSizeForKind(kind) {
+    if (kind === 'media') return 'compact';
+    if (kind === 'notes' || kind === 'map' || kind === 'graph' || kind === 'clima' || kind === 'painel' || kind === 'noticias') return 'wide';
+    return 'balanced';
+  }
+
+  function getActiveMediaInfo() {
+    const tabs = tabManager.getSnapshot().activeTabs;
+    const mediaTab = tabs.find(t => t.kind === 'video' || t.kind === 'imagem');
+    return mediaTab
+      ? { title: mediaTab.title, subtitle: mediaTab.payload?.nota || '', playing: mediaTab.kind === 'video' }
+      : null;
+  }
+
+  function syncDockMediaUI() {
+    const activeMedia = getActiveMediaInfo();
+    const trackEl = $('dockMediaTrack');
+    const artistEl = $('dockMediaArtist');
+    const coverEl = $('dockMediaCover');
+    if (trackEl) {
+      trackEl.textContent = String(
+        lastStatus?.spotify_track
+        || lastStatus?.media_title
+        || ((lastStatus?.palco?.kind === 'video' || lastStatus?.palco?.kind === 'media') ? lastStatus.palco?.titulo : '')
+        || activeMedia?.title
+        || 'Sessão de Mídia do Sistema',
+      );
+    }
+    const artistTxt = String(
+      lastStatus?.spotify_artist
+      || lastStatus?.media_artist
+      || ((lastStatus?.palco?.kind === 'video' || lastStatus?.palco?.kind === 'media') ? lastStatus.palco?.nota : '')
+      || activeMedia?.subtitle
+      || '',
+    ).trim();
+    if (artistEl) {
+      artistEl.textContent = artistTxt;
+      artistEl.hidden = !artistTxt;
+    }
+    const coverUrl = safeCoverUrl(
+      lastStatus?.media_cover
+      || lastStatus?.media_session?.cover_data_url
+      || activeMedia?.cover,
+    );
+    if (coverEl) {
+      if (coverUrl) {
+        if (coverEl.src !== coverUrl) coverEl.src = coverUrl;
+        coverEl.hidden = false;
+      } else {
+        coverEl.hidden = true;
+        coverEl.removeAttribute?.('src');
+      }
+    }
+    const slider = $('dockMediaVolume');
+    if (slider) {
+      slider.value = String(sharedVolume);
+      slider.style?.setProperty?.('--vol-pct', `${sharedVolume}%`);
+    }
+    const pctEl = $('dockMediaVolPct');
+    if (pctEl) pctEl.textContent = `${sharedVolume}%`;
+    const muteBtn = $('dockMediaMute');
+    if (muteBtn) muteBtn.setAttribute('aria-pressed', String(sharedMuted));
+    const playBtn = $('dockMediaPlay');
+    if (playBtn && typeof playBtn.replaceChildren === 'function' && typeof document !== 'undefined') {
+      const playing = lastStatus?.spotify_playing === true || activeMedia?.playing === true;
+      playBtn.replaceChildren(createSvgIcon(playing ? 'pause' : 'play', { size: 17 }));
+      playBtn.classList?.toggle?.('is-playing', playing);
+    }
+  }
+
+  function setSharedVolume(val, { dispatch = true, fromModule = false } = {}) {
+    const num = Math.max(0, Math.min(100, Math.round(Number(val) || 0)));
+    sharedVolume = num;
+    if (num > 0) sharedMuted = false;
+    syncDockMediaUI();
+    if (!fromModule && mountedModule?.id === 'media' && typeof mountedModule.update === 'function') {
+      mountedModule.update({ system_volume: sharedVolume, system_muted: sharedMuted });
+    }
+    if (dispatch) {
+      clearTimeout(volDebounceTimer);
+      volDebounceTimer = setTimeout(() => {
+        deps.sendCommand?.(`Coloque o volume em ${sharedVolume}%`);
+      }, 200);
+    }
+  }
 
   // Transição suave do núcleo com curva cubic-bezier(0.22, 1, 0.36, 1)
   const coreAnim = {
@@ -279,6 +380,11 @@ export function criarPalcoAdaptativo(deps = {}) {
     }
     mountedModule = null;
     mountedTabId = null;
+    const painel = $('palco');
+    if (painel?.dataset) {
+      delete painel.dataset.moduleActive;
+      delete painel.dataset.stageSize;
+    }
   }
 
   function renderVoicePill() {
@@ -293,9 +399,10 @@ export function criarPalcoAdaptativo(deps = {}) {
       (captureText && now < captureUntil),
     );
     const speaking = lastStatus.speaking === true;
+    const awaitingReply = lastStatus.awaiting_reply === true;
     const routeLabel = executionRoute === 'cloud' ? prof.cloudFailoverLabel : prof.fastPathLabel;
 
-    if (!active && !capturing && !(layoutMode === 'focus' && speaking)) {
+    if (!active && !capturing && !awaitingReply && !streamActive && !(layoutMode === 'focus' && speaking)) {
       pill.hidden = true;
       pill.dataset.substate = 'idle';
       return;
@@ -306,6 +413,15 @@ export function criarPalcoAdaptativo(deps = {}) {
     const textEl = $('voicePillText');
     const badgeEl = $('voicePillBadge');
     const closeBtn = $('voicePillClose');
+
+    if (streamActive && !active) {
+      pill.dataset.substate = 'capture';
+      if (iconEl) iconEl.textContent = '◈';
+      if (textEl) textEl.textContent = streamText || `${prof.displayName} processando…`;
+      if (badgeEl) badgeEl.textContent = routeLabel;
+      if (closeBtn) closeBtn.hidden = true;
+      return;
+    }
 
     if (capturing && (!active || now < captureUntil)) {
       pill.dataset.substate = 'capture';
@@ -325,14 +441,23 @@ export function criarPalcoAdaptativo(deps = {}) {
       return;
     }
 
+    if (!active && awaitingReply) {
+      pill.dataset.substate = 'capture';
+      if (iconEl) iconEl.textContent = '◉';
+      if (textEl) textEl.textContent = 'Pode responder diretamente (sem palavra de ativação)';
+      if (badgeEl) badgeEl.textContent = 'ESCUTA ATIVA';
+      if (closeBtn) closeBtn.hidden = true;
+      return;
+    }
+
     pill.dataset.substate = 'consolidated';
     const idx = snap.activeTabs.findIndex(t => t.id === active.id);
     if (iconEl) iconEl.textContent = active.icon || '◈';
     if (textEl) textEl.textContent = active.title || 'Palco';
     if (badgeEl) {
       badgeEl.textContent = snap.activeTabs.length > 1
-        ? `${idx + 1}/${snap.activeTabs.length} · ${routeLabel}`
-        : `${active.kind.toUpperCase()} · ${routeLabel}`;
+        ? `${idx + 1}/${snap.activeTabs.length}`
+        : active.kind.toUpperCase();
     }
     if (closeBtn) closeBtn.hidden = false;
   }
@@ -355,6 +480,22 @@ export function criarPalcoAdaptativo(deps = {}) {
     }
   }
 
+  function renderStageTabs(snap) {
+    const nav = $('palcoTabs');
+    if (!nav || typeof nav.replaceChildren !== 'function') return;
+    nav.replaceChildren();
+    nav.hidden = snap.activeTabs.length === 0;
+    for (const tab of snap.activeTabs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'palco-tab';
+      btn.setAttribute('aria-current', String(tab.id === snap.activeTabId));
+      btn.append(el('span', 'palco-tab-label', tab.title));
+      btn.addEventListener('click', () => tabManager.activateTab(tab.id));
+      nav.append(btn);
+    }
+  }
+
   function renderHistoryPopover() {
     const histList = $('dockHistoryList');
     const closedList = $('dockHistoryClosed');
@@ -366,14 +507,32 @@ export function criarPalcoAdaptativo(deps = {}) {
     } else {
       for (const item of commandHistory.slice(0, 8)) {
         const row = el('div', 'popover-row');
-        row.append(el('span', 'popover-row-text', item.text));
-        const btn = el('button', 'ghost tiny', 'repetir');
+        if (row.dataset) row.dataset.origin = item.fromVoice ? 'voice' : 'text';
+        const bodyBtn = document.createElement('button');
+        bodyBtn.type = 'button';
+        bodyBtn.className = 'popover-row-body';
+        bodyBtn.setAttribute('aria-expanded', 'false');
+        const txtSpan = el('span', 'popover-row-text', item.text);
+        let hhmm = '--:--';
+        try {
+          if (item.at) {
+            hhmm = new Date(item.at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+          }
+        } catch {}
+        const metaSpan = el('span', 'popover-row-meta', `${item.fromVoice ? 'Voz' : 'Texto'} · ${hhmm}`);
+        bodyBtn.append(txtSpan, metaSpan);
+        bodyBtn.addEventListener('click', () => {
+          const expanded = row.classList.toggle('is-expanded');
+          bodyBtn.setAttribute('aria-expanded', String(expanded));
+        });
+
+        const btn = el('button', 'ghost tiny popover-row-action', 'repetir');
         btn.type = 'button';
         btn.addEventListener('click', () => {
           togglePopover(null);
           deps.sendCommand?.(item.text);
         });
-        row.append(btn);
+        row.append(bodyBtn, btn);
         histList.append(row);
       }
     }
@@ -481,6 +640,7 @@ export function criarPalcoAdaptativo(deps = {}) {
     $('dockMediaToggle')?.setAttribute('aria-expanded', String(next === 'media'));
     $('dockConfigToggle')?.setAttribute('aria-expanded', String(next === 'config'));
     if (next === 'history') renderHistoryPopover();
+    if (next === 'media') syncDockMediaUI();
     if (next === 'config') renderConfigPopover();
   }
 
@@ -490,6 +650,7 @@ export function criarPalcoAdaptativo(deps = {}) {
 
     const active = snap.activeTab;
     renderPagination();
+    renderStageTabs(snap);
     renderVoicePill();
 
     if (!active) {
@@ -499,19 +660,25 @@ export function criarPalcoAdaptativo(deps = {}) {
       return;
     }
 
+    const painel = $('palco');
+    if (painel?.dataset) painel.dataset.stageSize = stageSizeForKind(active.kind);
+
     const mod = getStageModule(active.kind);
     if (mod) {
       if (mountedTabId !== active.id || mountedModule !== mod) {
         unmountActiveModule();
-        const painel = $('palco');
         const corpo = $('palcoBody');
         if (painel && corpo) {
           painel.hidden = false;
           painel.classList.remove('saindo');
+          if (painel.dataset) {
+            painel.dataset.moduleActive = 'true';
+            painel.dataset.stageSize = stageSizeForKind(active.kind);
+          }
           $('palcoKind').textContent = active.kind;
           $('palcoTitle').textContent = active.title;
-          $('palcoNote').textContent = 'Use Ctrl+Tab, swipe ou comandos de voz para alternar abas.';
-          $('palcoSource').textContent = 'módulo interativo';
+          $('palcoNote').textContent = '';
+          $('palcoSource').textContent = '';
           $('palcoSound').hidden = true;
           $('palcoExternal').hidden = true;
           mountedModule = mod;
@@ -521,11 +688,15 @@ export function criarPalcoAdaptativo(deps = {}) {
             getMobileTelemetry: () => lastMobileTelemetry,
             getActiveProfile: activeProfile,
             getExecutionRoute: () => executionRoute,
+            getActiveMedia: getActiveMediaInfo,
+            getVolume: () => ({ level: sharedVolume, muted: sharedMuted }),
+            setVolume: val => setSharedVolume(val, { dispatch: true, fromModule: true }),
             subscribeTelemetry: opts => deps.subscribeTelemetry?.(opts),
             unsubscribeTelemetry: opts => deps.unsubscribeTelemetry?.(opts),
             sendCommand: text => deps.sendCommand?.(text),
             openExternal: url => deps.openExternal?.(url),
             loadGraphData: () => deps.loadGraphData?.(),
+            loadSkillsGraph: () => deps.loadSkillsGraph?.(),
             loadAgenda: () => deps.loadAgenda?.(),
             onHardwareAlert: activeAlert => grid.setAlert(activeAlert),
           });
@@ -539,6 +710,7 @@ export function criarPalcoAdaptativo(deps = {}) {
     }
 
     unmountActiveModule();
+    if (painel?.dataset) painel.dataset.stageSize = stageSizeForKind(active.kind);
     deps.onShowBackendCard?.(active.payload);
     syncCorePosition({ shockwave: true });
   }
@@ -567,7 +739,7 @@ export function criarPalcoAdaptativo(deps = {}) {
     if (!dados || typeof dados !== 'object') return;
     clearTimeout(autoCloseTimer);
     autoCloseTimer = 0;
-    const icons = { video: '▶', imagem: '◫', pdf: '▤', site: '⌘', texto: '≡', noticias: '◈' };
+    const icons = { video: '▶', imagem: '◫', pdf: '▤', site: '⌘', texto: '≡', noticias: '◈', clima: '◎', painel: '▤' };
     const tipo = String(dados.tipo || 'texto');
     const hasTabs = tabManager.getSnapshot().activeTabs.length > 0;
     const baseId = String(dados.id || `backend:${tipo}:${dados.titulo || 'card'}`);
@@ -578,7 +750,7 @@ export function criarPalcoAdaptativo(deps = {}) {
       title: String(dados.titulo || tipo),
       icon: icons[tipo] || '◈',
       payload: dados,
-      quickAutoClose: dados.quick === true || quick,
+      quickAutoClose: (tipo === 'clima' || tipo === 'painel') ? false : (dados.quick === true || quick),
     }, { preserveExisting: Boolean(!dados.id || bargeIn || hasTabs) });
     if (opened) deps.playSfx?.(SFX_EVENTS.cardOpen);
   }
@@ -693,6 +865,14 @@ export function criarPalcoAdaptativo(deps = {}) {
       lastMobileTelemetry = st.mobile_telemetry;
     }
 
+    if (Number.isFinite(Number(st.volume_percent)) && st.volume_percent !== null) {
+      sharedVolume = Math.max(0, Math.min(100, Math.round(Number(st.volume_percent))));
+    }
+    if (typeof st.volume_muted === 'boolean') {
+      sharedMuted = st.volume_muted;
+    }
+    syncDockMediaUI();
+
     if (mountedModule && (mountedModule.id === 'hardware' || mountedModule.id === 'media')) {
       mountedModule.update({ ...st, mobile_telemetry: st.mobile_telemetry || lastMobileTelemetry, execution_route: executionRoute });
     }
@@ -768,9 +948,14 @@ export function criarPalcoAdaptativo(deps = {}) {
   $('dockMediaPrev')?.addEventListener?.('click', () => deps.sendCommand?.('Volte para a música anterior'));
   $('dockMediaPlay')?.addEventListener?.('click', () => deps.sendCommand?.('Pause ou retome a música'));
   $('dockMediaNext')?.addEventListener?.('click', () => deps.sendCommand?.('Passe para a próxima música'));
-  $('dockMediaVolDown')?.addEventListener?.('click', () => deps.sendCommand?.('Diminua o volume do PC'));
-  $('dockMediaVolUp')?.addEventListener?.('click', () => deps.sendCommand?.('Aumente o volume do PC'));
-  $('dockMediaMute')?.addEventListener?.('click', () => deps.sendCommand?.('Mute o volume do PC'));
+  $('dockMediaMute')?.addEventListener?.('click', () => {
+    sharedMuted = !sharedMuted;
+    syncDockMediaUI();
+    deps.sendCommand?.('Mute o volume do PC');
+  });
+  $('dockMediaVolume')?.addEventListener?.('input', ev => {
+    setSharedVolume(ev?.target?.value ?? 50, { dispatch: true });
+  });
 
   const onResize = () => syncCorePosition({ shockwave: false });
   window.addEventListener('resize', onResize);
@@ -823,6 +1008,25 @@ export function criarPalcoAdaptativo(deps = {}) {
       }
     },
     getExecutionRoute: () => executionRoute,
+    onAiStream(data) {
+      if (!data || typeof data !== 'object') return;
+      const phase = String(data.phase || 'delta');
+      if (typeof data.route === 'string') {
+        executionRoute = data.route.toLowerCase().includes('cloud') ? 'cloud' : 'fast_path';
+      }
+      if (phase === 'start') {
+        streamActive = true;
+        streamText = `${activeProfile().displayName} processando…`;
+      } else if (phase === 'delta') {
+        streamActive = true;
+        const txt = String(data.text || data.delta || '').replace(/\s+/g, ' ').trim();
+        if (txt) streamText = txt.slice(0, 140);
+      } else {
+        streamActive = false;
+        streamText = '';
+      }
+      renderVoicePill();
+    },
     setDiscreetMode,
     isDiscreetMode: () => discreetMode,
     onMobileTelemetrySample(sample) {
@@ -881,6 +1085,7 @@ export function criarPalcoAdaptativo(deps = {}) {
     },
     destruir() {
       clearTimeout(autoCloseTimer);
+      clearTimeout(volDebounceTimer);
       cancelAnimationFrame(coreAnim.raf);
       unmountActiveModule();
       grid.destruir();

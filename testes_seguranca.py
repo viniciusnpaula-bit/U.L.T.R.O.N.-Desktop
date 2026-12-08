@@ -225,7 +225,7 @@ class T05_a_07_AltoCritico(Base):
         self.assertIn("NEGADA", r)
 
     def test07d_critico_exige_pin_quando_configurado(self):
-        config.PIN = "4321"
+        config.PIN_HASH = seguranca.gerar_pin_hash("4321")
         c = Conf(False)
         self.rodar("executar_comando", {"comando": "ping 8.8.8.8"}, c)
         self.assertTrue(c.pedidos[0]["exige_pin"])
@@ -328,7 +328,7 @@ class T11d_CanalDeVoz(Base):
             self.assertIs(r, esperado, repr(tecla))
 
     def test_pin_sem_teclado_nega(self):
-        config.PIN = "1234"
+        config.PIN_HASH = seguranca.gerar_pin_hash("1234")
         ped = self.pedido("CRITICO")
         self.assertTrue(ped["exige_pin"])
         self.assertIs(confirmacao.criar_confirmador_voz(FakeOuvido([["sim"]]), FakeVoz())("?", ped), False)
@@ -499,7 +499,8 @@ class T17_SessaoDesbloqueada(Base):
         super().setUp()
         self._eh_admin_orig = seguranca.eh_admin
         seguranca.eh_admin = lambda: False
-        config.PIN = "2468"
+        config.PIN_HASH = seguranca.gerar_pin_hash("2468")
+        config.PIN = ""
         sessao.desbloquear("pin")
 
     def tearDown(self):
@@ -508,11 +509,11 @@ class T17_SessaoDesbloqueada(Base):
         config.PIN_HASH = ""
         seguranca.eh_admin = self._eh_admin_orig
 
-    def test_alto_local_reversivel_executa_sem_confirmacao(self):
+    def test_alto_local_ainda_exige_confirmacao_mesmo_desbloqueado(self):
         c = Conf(False)
         self.rodar("pressionar_tecla", {"teclas": "alt+f4"}, c, origem="desktop")
-        self.assertEqual(c.pedidos, [])
-        self.assertTrue(self.executou("pressionar_tecla"))
+        self.assertEqual(len(c.pedidos), 1)
+        self.assertFalse(self.executou("pressionar_tecla"))
 
     def test_alto_de_outra_origem_continua_confirmando(self):
         for origem in ("telegram", "fluxo", "teste", "desconhecida"):
@@ -522,7 +523,7 @@ class T17_SessaoDesbloqueada(Base):
             self.assertFalse(self.executou("pressionar_tecla"), origem)
             CHAMADAS.clear()
 
-    def test_irreversiveis_confirmam_sem_pin(self):
+    def test_irreversiveis_confirmam_sem_dispensar_controle(self):
         casos = (("desligar_pc", {}), ("reiniciar_pc", {}),
                  ("apagar_arquivo", {"caminho": str(PERMITIDO / "x.txt")}))
         for nome, args in casos:
@@ -539,12 +540,12 @@ class T17_SessaoDesbloqueada(Base):
             self.assertEqual(seguranca.autorizar(cls, nome, "desktop"),
                              (seguranca.CONFIRM, "high_risk_action"), nome)
 
-    def test_critico_confirma_e_nao_pede_pin(self):
+    def test_critico_confirma_e_exige_pin_step_up(self):
         c = Conf(True)
         self.rodar("executar_comando", {"comando": "ipconfig /all"}, c, origem="desktop")
         self.assertEqual(len(c.pedidos), 1)
         self.assertEqual(c.pedidos[0]["risco"], "CRITICO")
-        self.assertFalse(c.pedidos[0]["exige_pin"])
+        self.assertTrue(c.pedidos[0]["exige_pin"])
 
     def test_allowlist_e_comando_bloqueado_continuam_valendo(self):
         r = self.rodar("apagar_arquivo", {"caminho": "C:\\Windows\\x"}, Conf(True), origem="desktop")
@@ -558,14 +559,336 @@ class T17_SessaoDesbloqueada(Base):
         self.rodar("pressionar_tecla", {"teclas": "alt+f4"}, c, origem="desktop")
         self.assertEqual(len(c.pedidos), 1)
 
-    def test_novo_pedido_desconta_pin_so_nas_origens_locais(self):
+    def test_novo_pedido_exige_pin_para_critico_em_todas_origens(self):
         cls = seguranca.Classificacao(seguranca.CRITICO)
-        for origem in ("desktop", "voz", "terminal"):
-            pedido = seguranca.novo_pedido("executar_comando", {}, cls, origem)
-            self.assertFalse(pedido["exige_pin"], origem)
-        for origem in ("telegram", "fluxo", "teste", "desconhecida"):
+        for origem in ("desktop", "voz", "terminal", "telegram", "fluxo", "teste", "desconhecida"):
             pedido = seguranca.novo_pedido("executar_comando", {}, cls, origem)
             self.assertTrue(pedido["exige_pin"], origem)
+            self.assertTrue(pedido["operation_digest"])
+            self.assertIn("session_epoch", pedido)
+
+
+class TestPoliticaRuntimeContextoEPin(Base):
+    def setUp(self):
+        super().setUp()
+        self._sessao_tmp = RAIZ / f"sessao_pin_{id(self)}.json"
+        for p in (self._sessao_tmp, self._sessao_tmp.with_name(self._sessao_tmp.name + ".sig")):
+            p.unlink(missing_ok=True)
+        tok = seguranca._AUTH_CTX.set(None)
+        seguranca._AUTH_CTX.reset(tok)
+
+    def tearDown(self):
+        # Garante que _AUTH_CTX volte a None caso algum teste tenha deixado estado
+        while seguranca._AUTH_CTX.get() is not None:
+            seguranca._AUTH_CTX.set(None)
+        for p in (
+            self._sessao_tmp,
+            self._sessao_tmp.with_name(self._sessao_tmp.name + ".sig"),
+            self._sessao_tmp.with_suffix(".tmp"),
+            self._sessao_tmp.with_name(self._sessao_tmp.name + ".sig").with_suffix(".sig.tmp"),
+        ):
+            p.unlink(missing_ok=True)
+        config.PIN = ""
+        config.PIN_HASH = ""
+        sessao.bloquear()
+        escrever_config()
+
+    def test_classificar_acao_desconhecida_fail_closed(self):
+        for invalida in ("", "   ", None, "acao.inexistente"):
+            cls = seguranca.classificar_acao_runtime(invalida)
+            self.assertEqual(cls.negar, "unknown_runtime_action")
+            self.assertFalse(cls.na_allowlist)
+            self.assertEqual(seguranca.autorizar(cls, str(invalida), "desktop"), (seguranca.DENY, "unknown_runtime_action"))
+
+    def test_classificar_acoes_alto_e_critico(self):
+        config.PIN_HASH = seguranca.gerar_pin_hash("246810")
+        acoes_alto = (
+            ("sistema.autostart", None),
+            ("cofre.guardar", None),
+            ("cofre.remover", None),
+            ("skill.aprovar", None),
+            ("sistema.update.preparar", None),
+            ("mobile.pairing.rotacionar", None),
+            ("mobile.pairing.revogar", None),
+            ("mobile.firewall", None),
+            ("tarefa.aprovar", {"aprovada": True}),
+        )
+        for acao, ctx in acoes_alto:
+            cls = seguranca.classificar_acao_runtime(acao, ctx)
+            self.assertEqual(cls.risco, seguranca.ALTO, acao)
+            self.assertEqual(seguranca.autorizar(cls, acao, "desktop"), (seguranca.CONFIRM, "high_risk_action"), acao)
+
+        for acao in ("sistema.update.executar", "sistema.update.rollback", "cofre.alterar_pin"):
+            cls = seguranca.classificar_acao_runtime(acao)
+            self.assertEqual(cls.risco, seguranca.CRITICO, acao)
+            self.assertEqual(seguranca.autorizar(cls, acao, "desktop"), (seguranca.CONFIRM, "critical_risk_action"), acao)
+            pedido = seguranca.novo_pedido(acao, {}, cls, "desktop")
+            self.assertTrue(pedido["exige_pin"], acao)
+
+    def test_classificar_onboarding_provider_e_pin(self):
+        cls_sem_chave = seguranca.classificar_acao_runtime("onboarding.provider", {"tem_chave": False, "contexto_setup": False})
+        self.assertEqual(cls_sem_chave.risco, seguranca.BAIXO)
+        self.assertEqual(seguranca.autorizar(cls_sem_chave, "onboarding.provider", "desktop")[0], seguranca.ALLOW)
+
+        cls_setup = seguranca.classificar_acao_runtime("onboarding.provider", {"tem_chave": True, "contexto_setup": True})
+        self.assertEqual(cls_setup.risco, seguranca.MEDIO)
+        self.assertTrue(cls_setup.na_allowlist)
+        self.assertEqual(seguranca.autorizar(cls_setup, "onboarding.provider", "desktop")[0], seguranca.ALLOW)
+
+        cls_pos_setup = seguranca.classificar_acao_runtime("onboarding.provider", {"tem_chave": True, "contexto_setup": False})
+        self.assertEqual(cls_pos_setup.risco, seguranca.ALTO)
+        self.assertEqual(cls_pos_setup.operacao, "cofre.guardar")
+        self.assertEqual(seguranca.autorizar(cls_pos_setup, "onboarding.provider", "desktop"), (seguranca.CONFIRM, "high_risk_action"))
+
+        cls_pin_setup = seguranca.classificar_acao_runtime("onboarding.pin", {"pin_configurado": False, "contexto_setup": True})
+        self.assertEqual(cls_pin_setup.risco, seguranca.MEDIO)
+        self.assertTrue(cls_pin_setup.na_allowlist)
+
+        cls_pin_sem_setup = seguranca.classificar_acao_runtime("onboarding.pin", {"pin_configurado": False, "contexto_setup": False})
+        self.assertEqual(cls_pin_sem_setup.risco, seguranca.ALTO)
+
+        cls_pin_existe = seguranca.classificar_acao_runtime("onboarding.pin", {"pin_configurado": True, "contexto_setup": True})
+        self.assertEqual(cls_pin_existe.risco, seguranca.CRITICO)
+        self.assertEqual(cls_pin_existe.operacao, "cofre.alterar_pin")
+
+    def test_classificar_acoes_revisadas_medio_baixo_e_md_sync(self):
+        for acao in ("conversa.limpar", "mobile.island.push", "microphone.select"):
+            cls = seguranca.classificar_acao_runtime(acao)
+            self.assertEqual(cls.risco, seguranca.MEDIO, acao)
+            self.assertTrue(cls.na_allowlist, acao)
+            self.assertEqual(seguranca.autorizar(cls, acao, "desktop")[0], seguranca.ALLOW, acao)
+            self.assertEqual(seguranca.autorizar(cls, acao, "subagente")[0], seguranca.DENY, acao)
+            self.assertEqual(seguranca.autorizar(cls, acao, "heartbeat")[0], seguranca.DENY, acao)
+
+        escrever_config(confirmacao__medio="sempre")
+        for acao in ("conversa.limpar", "mobile.island.push", "microphone.select"):
+            cls = seguranca.classificar_acao_runtime(acao)
+            self.assertEqual(seguranca.autorizar(cls, acao, "desktop"), (seguranca.CONFIRM, "medium_risk_config_always_confirm"))
+
+        escrever_config()
+        for acao in ("onboarding.complete", "onboarding.reopen"):
+            cls = seguranca.classificar_acao_runtime(acao)
+            self.assertEqual(cls.risco, seguranca.BAIXO)
+            self.assertEqual(seguranca.autorizar(cls, acao, "desktop")[0], seguranca.ALLOW)
+
+        cls_push = seguranca.classificar_acao_runtime("mobile.md_sync", {"op": "push"})
+        self.assertEqual(cls_push.risco, seguranca.MEDIO)
+        self.assertTrue(cls_push.na_allowlist)
+        cls_manifest = seguranca.classificar_acao_runtime("mobile.md_sync", {"op": "manifest"})
+        self.assertEqual(cls_manifest.risco, seguranca.BAIXO)
+
+    def test_autorizar_escopo_contexto_derivado_e_anti_forja(self):
+        self.assertFalse(hasattr(seguranca, "escopo_derivado"))
+
+        cls_alto = seguranca.classificar_acao_runtime("mobile.pairing.rotacionar")
+        executou = False
+        with self.assertRaises(seguranca.AcaoNegadaError) as cm:
+            with seguranca.autorizar_escopo(cls_alto, "mobile.pairing.rotacionar", confirmar=Conf(False), origem="desktop"):
+                executou = True
+        self.assertIsInstance(cm.exception, PermissionError)
+        self.assertEqual(cm.exception.motivo, "user_cancelled")
+        self.assertFalse(executou)
+
+        sessao.desbloquear("pin")
+        cls_sub_baixo = seguranca.classificar_acao_runtime("voz.config")
+        with seguranca.autorizar_escopo(
+            cls_alto,
+            "mobile.pairing.rotacionar",
+            confirmar=Conf(True),
+            origem="desktop",
+            derivar=frozenset({"voz.config", "*"}),
+        ):
+            ok_sub, motivo_sub = seguranca.exigir_autorizacao(cls_sub_baixo, "voz.config", confirmar=None, origem="desktop")
+            self.assertTrue(ok_sub)
+            self.assertEqual(motivo_sub, "derived_from:mobile.pairing.rotacionar")
+
+            # Wildcard "*" deve ser ignorado: operação não listada cai no fluxo normal
+            cls_alto_sub = seguranca.classificar_acao_runtime("cofre.guardar")
+            ok_alto_sub, motivo_alto_sub = seguranca.exigir_autorizacao(cls_alto_sub, "cofre.guardar", confirmar=None, origem="desktop")
+            self.assertFalse(ok_alto_sub)
+            self.assertEqual(motivo_alto_sub, "no_confirmation_channel")
+
+        # Tentativa de escalonamento: raiz BAIXO não pode derivar ALTO sem confirmação
+        cls_baixo = seguranca.classificar_acao_runtime("voz.config")
+        with seguranca.autorizar_escopo(
+            cls_baixo,
+            "voz.config",
+            confirmar=None,
+            origem="desktop",
+            derivar=frozenset({"cofre.guardar"}),
+        ):
+            ok_esc, motivo_esc = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("cofre.guardar"),
+                "cofre.guardar",
+                confirmar=None,
+                origem="desktop",
+            )
+            self.assertFalse(ok_esc)
+            self.assertEqual(motivo_esc, "no_confirmation_channel")
+
+        # Mudança de session_epoch (lock) invalida derivação imediatamente
+        with seguranca.autorizar_escopo(
+            cls_alto,
+            "mobile.pairing.rotacionar",
+            confirmar=Conf(True),
+            origem="desktop",
+            derivar=frozenset({"skill.aprovar"}),
+        ):
+            sessao.bloquear()
+            ok_pos_lock, motivo_pos_lock = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("skill.aprovar"),
+                "skill.aprovar",
+                confirmar=None,
+                origem="desktop",
+            )
+            self.assertFalse(ok_pos_lock)
+            self.assertEqual(motivo_pos_lock, "no_confirmation_channel")
+
+        # AuthContext forjado com selo falso é rejeitado com DENY
+        forjado = seguranca.AuthContext(
+            kind="derived",
+            root_action="fake",
+            root_risk=seguranca.CRITICO,
+            allowed_derived=frozenset({"cofre.guardar"}),
+            session_epoch="",
+            origem="desktop",
+            _seal=b"0" * 16,
+        )
+        tok = seguranca._AUTH_CTX.set(forjado)
+        try:
+            ok_forj, motivo_forj = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("cofre.guardar"),
+                "cofre.guardar",
+                confirmar=Conf(True),
+                origem="desktop",
+            )
+            self.assertFalse(ok_forj)
+            self.assertEqual(motivo_forj, "invalid_auth_context_seal")
+        finally:
+            seguranca._AUTH_CTX.reset(tok)
+
+        # Exceção no corpo limpa _AUTH_CTX
+        with self.assertRaises(RuntimeError):
+            with seguranca.autorizar_escopo(cls_alto, "mobile.pairing.rotacionar", confirmar=Conf(True), origem="desktop", derivar=frozenset({"voz.config"})):
+                self.assertIsNotNone(seguranca._AUTH_CTX.get())
+                raise RuntimeError("falha simulada")
+        self.assertIsNone(seguranca._AUTH_CTX.get())
+
+    def test_escopo_sistema_restrito(self):
+        self.assertEqual(
+            set(seguranca._ROTINAS_SISTEMA.keys()),
+            {"desktop_startup", "graceful_shutdown", "monitoring_readonly"},
+        )
+        with self.assertRaises(seguranca.AcaoNegadaError) as cm:
+            with seguranca.escopo_sistema("watchdog_self_heal"):
+                pass
+        self.assertEqual(cm.exception.motivo, "unknown_system_routine")
+
+        with seguranca.escopo_sistema("monitoring_readonly"):
+            ok, motivo = seguranca.exigir_autorizacao(seguranca.classificar_acao_runtime("voz.config"), "voz.config")
+            self.assertFalse(ok)
+            self.assertEqual(motivo, "system_scope_operation_not_allowed")
+
+        with seguranca.escopo_sistema("desktop_startup"):
+            ok, motivo = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("sistema.lifecycle.iniciar"),
+                "sistema.lifecycle.iniciar",
+            )
+            self.assertTrue(ok)
+            self.assertEqual(motivo, "system_routine:desktop_startup")
+
+            ok_alto, motivo_alto = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("cofre.guardar"),
+                "cofre.guardar",
+            )
+            self.assertFalse(ok_alto)
+            self.assertEqual(motivo_alto, "system_scope_risk_not_allowed")
+
+            ok_outro, motivo_outro = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("voz.config"),
+                "voz.config",
+            )
+            self.assertFalse(ok_outro)
+            self.assertEqual(motivo_outro, "system_scope_operation_not_allowed")
+
+        with seguranca.escopo_sistema("graceful_shutdown"):
+            ok1, _ = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("sistema.lifecycle.encerrar"),
+                "sistema.lifecycle.encerrar",
+            )
+            ok2, _ = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("sistema.keep_awake.liberar"),
+                "sistema.keep_awake.liberar",
+            )
+            self.assertTrue(ok1)
+            self.assertTrue(ok2)
+            ok_crit, motivo_crit = seguranca.exigir_autorizacao(
+                seguranca.classificar_acao_runtime("sistema.update.executar"),
+                "sistema.update.executar",
+            )
+            self.assertFalse(ok_crit)
+            self.assertEqual(motivo_crit, "system_scope_risk_not_allowed")
+
+    def test_novo_pedido_nao_vaza_segredos_de_args(self):
+        cls = seguranca.Classificacao(seguranca.ALTO, "cofre.guardar", False)
+        pedido = seguranca.novo_pedido(
+            "cofre_guardar",
+            {"api_key": "sk-super-segredo-99999", "valor": "segredo-xyz"},
+            cls,
+            "desktop",
+        )
+        self.assertNotIn("sk-super-segredo-99999", pedido["mensagem"])
+        self.assertNotIn("segredo-xyz", pedido["mensagem"])
+        self.assertEqual(pedido["args"].get("api_key"), "***")
+        self.assertNotIn("segredo-xyz", str(pedido["args"].get("valor")))
+
+    def test_verificar_pin_com_lockout_e_adulteracao(self):
+        config.PIN_HASH = ""
+        self.assertEqual(
+            seguranca.verificar_pin_com_lockout("1234", arquivo=self._sessao_tmp),
+            (False, "no_method_configured"),
+        )
+
+        config.PIN_HASH = seguranca.gerar_pin_hash("654321")
+        self.assertEqual(
+            seguranca.verificar_pin_com_lockout("654321", arquivo=self._sessao_tmp),
+            (True, "ok"),
+        )
+
+        for i in range(seguranca.PIN_FALHAS_MAX - 1):
+            self.assertEqual(
+                seguranca.verificar_pin_com_lockout("000000", arquivo=self._sessao_tmp),
+                (False, "pin_invalid_or_missing"),
+                f"tentativa {i + 1}",
+            )
+        self.assertEqual(
+            seguranca.verificar_pin_com_lockout("000000", arquivo=self._sessao_tmp),
+            (False, "pin_locked_out"),
+        )
+        # Mesmo com PIN correto, permanece bloqueado durante o lockout
+        self.assertEqual(
+            seguranca.verificar_pin_com_lockout("654321", arquivo=self._sessao_tmp),
+            (False, "pin_locked_out"),
+        )
+
+        # Novo arquivo com selo válido é adulterado -> falha fechado em lockout
+        arq_adulterado = RAIZ / f"sessao_adulterada_{id(self)}.json"
+        for p in (arq_adulterado, arq_adulterado.with_name(arq_adulterado.name + ".sig")):
+            p.unlink(missing_ok=True)
+        try:
+            self.assertEqual(
+                seguranca.verificar_pin_com_lockout("000000", arquivo=arq_adulterado),
+                (False, "pin_invalid_or_missing"),
+            )
+            # Tenta zerar manualmente as falhas sem atualizar o selo HMAC
+            arq_adulterado.write_text('{"unlock_falhas": 0, "unlock_espera_ate": 0.0}', encoding="utf-8")
+            self.assertEqual(
+                seguranca.verificar_pin_com_lockout("654321", arquivo=arq_adulterado),
+                (False, "pin_locked_out"),
+            )
+        finally:
+            for p in (arq_adulterado, arq_adulterado.with_name(arq_adulterado.name + ".sig")):
+                p.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
