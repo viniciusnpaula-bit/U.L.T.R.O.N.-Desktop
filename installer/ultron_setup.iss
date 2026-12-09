@@ -58,7 +58,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; Payload canônico único gerado por tools/build_setup.py em build\stage\app\
-Source: "..\build\stage\app\*"; Excludes: ".portable"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\build\stage\app\*"; Excludes: ".portable,permissoes.json"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; Políticas de permissão personalizadas do usuário preservadas entre upgrades
+Source: "..\build\stage\app\permissoes.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 
 ; Template .env opcional preservado entre upgrades e desinstalações
 Source: "..\.env.example"; DestDir: "{userappdata}\ULTRON"; DestName: ".env"; Flags: onlyifdoesntexist uninsneveruninstall

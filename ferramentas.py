@@ -2345,7 +2345,13 @@ def ajustar_brilho(nivel: int):
         import subprocess as _sp
         cmd = ("(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods)."
                f"WmiSetBrightness(1,{valor})")
-        r = _sp.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=15)
+        r = _sp.run(
+            ["powershell", "-NoProfile", "-Command", cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0),
+        )
         if r.returncode == 0:
             return f"Brilho em {valor}%."
         return "Não consegui ajustar o brilho: a tela não aceita controle por software (monitor externo)."

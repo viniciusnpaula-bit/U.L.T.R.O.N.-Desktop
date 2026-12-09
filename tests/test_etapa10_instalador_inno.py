@@ -63,6 +63,14 @@ def test_03_preservacao_estrita_configuracao_usuario():
     assert "uninsneveruninstall" in line
 
 
+def test_03b_preservacao_permissoes_json_no_iss():
+    """3b. O arquivo permissoes.json nunca deve ser sobrescrito em upgrades via Inno Setup."""
+    content = (ROOT / "installer" / "ultron_setup.iss").read_text(encoding="utf-8")
+    assert 'Excludes: ".portable,permissoes.json"' in content
+    perms_lines = [line for line in content.splitlines() if "permissoes.json" in line and "Flags:" in line]
+    assert any("onlyifdoesntexist" in line and "uninsneveruninstall" in line for line in perms_lines)
+
+
 def test_04_bloqueio_de_pastas_de_desenvolvimento_no_iss():
     """4. O script não deve incluir pastas de desenvolvimento como .git ou .venv."""
     iss_file = ROOT / "installer" / "ultron_setup.iss"

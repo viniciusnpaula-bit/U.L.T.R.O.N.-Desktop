@@ -231,10 +231,21 @@ def stage_canonical_app(launcher_exe: Path, runtime_dir: Path, electron_unpacked
         shutil.copy2(lock_file, tools_dest / lock_file.name)
 
     # 4. Metadados e docs
+    product_version, _, _ = _product_version()
     for rel_name in ROOT_DATA_FILES:
         src = ROOT / rel_name
         if src.is_file():
             shutil.copy2(src, STAGE_APP / rel_name)
+
+    perm_src = ROOT / "permissoes.json"
+    if perm_src.is_file():
+        perm_data = json.loads(perm_src.read_text(encoding="utf-8"))
+        if isinstance(perm_data, dict):
+            defaults_payload = {"_defaults_version": product_version, **perm_data}
+            (STAGE_APP / "permissoes.defaults.json").write_text(
+                json.dumps(defaults_payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
 
     # 5. Runtime Python Embedded (preserva stdlib .pyc extraída de python314.zip; exclui backups e __pycache__)
     rt_dest = STAGE_APP / "runtime" / "python"
@@ -253,7 +264,6 @@ def stage_canonical_app(launcher_exe: Path, runtime_dir: Path, electron_unpacked
     shutil.copytree(electron_unpacked, el_dest / "win-unpacked")
 
     # 7. Manifesto canônico de integridade da release
-    product_version, _, _ = _product_version()
     rt_meta = {}
     rt_info_path = rt_dest / "RUNTIME_INFO.json"
     if rt_info_path.is_file():

@@ -119,7 +119,7 @@ class VigilanciaProcessos:
         if not cfg.get("plano_energia_ativo"):
             return
         try:
-            processos_ops.listar_planos_energia()
+            processos_ops._obter_plano_energia_ativo()
         except Exception as e:
             _log.warning("Erro na rotina de energia: %s", e)
 

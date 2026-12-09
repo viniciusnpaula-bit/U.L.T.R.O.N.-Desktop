@@ -20,6 +20,7 @@ Decisões de segurança:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -74,6 +75,86 @@ class UpdateError(RuntimeError):
 def _version_tuple(value: str) -> tuple[int, ...]:
     parts = re.findall(r"\d+", str(value or ""))
     return tuple(int(part) for part in parts[:4]) or (0,)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            bloco = fh.read(65536)
+            if not bloco:
+                break
+            digest.update(bloco)
+    return digest.hexdigest().lower()
+
+
+def _caminho_protegido(rel_posix: str) -> bool:
+    if not isinstance(rel_posix, str) or not rel_posix or "\x00" in rel_posix or "\\" in rel_posix:
+        return True
+    if PureWindowsPath(rel_posix).is_absolute() or PureWindowsPath(rel_posix).drive:
+        return True
+    partes = Path(rel_posix).parts
+    if not partes or any(p in {"", ".", ".."} or ":" in p for p in partes):
+        return True
+    partes_lower = [p.lower() for p in partes]
+    return partes_lower[0] in PROTECTED or any(p in PROTECAO_PASTAS for p in partes_lower)
+
+
+def calcular_revisao_permissoes(
+    user_perms_path: Path,
+    old_defaults_path: Path,
+    new_defaults_path: Path,
+    *,
+    from_version: str,
+    to_version: str,
+) -> dict | None:
+    """Calcula novidades de permissões sem jamais modificar nem ampliar permissoes.json."""
+    if not old_defaults_path.is_file() or not new_defaults_path.is_file():
+        return None
+    try:
+        old_def = json.loads(old_defaults_path.read_text(encoding="utf-8"))
+        new_def = json.loads(new_defaults_path.read_text(encoding="utf-8"))
+        user_cfg = json.loads(user_perms_path.read_text(encoding="utf-8")) if user_perms_path.is_file() else {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(old_def, dict) or not isinstance(new_def, dict) or not isinstance(user_cfg, dict):
+        return None
+
+    old_allow = old_def.get("allowlist") if isinstance(old_def.get("allowlist"), dict) else {}
+    new_allow = new_def.get("allowlist") if isinstance(new_def.get("allowlist"), dict) else {}
+    user_allow = user_cfg.get("allowlist") if isinstance(user_cfg.get("allowlist"), dict) else {}
+
+    pending_allowlist: dict[str, list[str]] = {}
+    for lista_nome in ("operacoes", "teclas_seguras", "comandos"):
+        old_items = old_allow.get(lista_nome) if isinstance(old_allow.get(lista_nome), list) else []
+        new_items = new_allow.get(lista_nome) if isinstance(new_allow.get(lista_nome), list) else []
+        user_items = user_allow.get(lista_nome) if isinstance(user_allow.get(lista_nome), list) else []
+        old_set = set(str(x) for x in old_items)
+        user_set = set(str(x) for x in user_items)
+        novos = [str(x) for x in new_items if str(x) not in old_set and str(x) not in user_set]
+        if novos:
+            pending_allowlist[lista_nome] = novos
+
+    new_config_keys: list[str] = []
+    for sec in ("confirmacao", "timeouts", "allowlist", "criticas"):
+        old_sec = old_def.get(sec) if isinstance(old_def.get(sec), dict) else {}
+        new_sec = new_def.get(sec) if isinstance(new_def.get(sec), dict) else {}
+        user_sec = user_cfg.get(sec) if isinstance(user_cfg.get(sec), dict) else {}
+        for chave in new_sec:
+            if chave not in old_sec and chave not in user_sec:
+                new_config_keys.append(f"{sec}.{chave}")
+
+    if not pending_allowlist and not new_config_keys:
+        return None
+
+    return {
+        "schema": 1,
+        "from_version": str(from_version),
+        "to_version": str(to_version),
+        "acknowledged": False,
+        "pending_allowlist": pending_allowlist,
+        "new_config_keys": sorted(new_config_keys),
+    }
 
 
 def _current_version(root: Path) -> str:
@@ -338,24 +419,25 @@ class UpdateManager:
         if self._job is not None:
             self._job = {**self._job, **values}
 
+    def _descartar_staging(self, work: Path | None) -> None:
+        if work is not None and work.exists():
+            shutil.rmtree(work, ignore_errors=True)
+
     def _apply_worker(self, restart_after: bool) -> None:
         work: Path | None = None
         sucesso_staging = False
         try:
             info = self.check()
             if info.get("status") != "ok":
-                self._set_job(status="erro", message=info.get("message") or "Não foi possível verificar.")
-                return
+                raise UpdateError(info.get("message") or "Não foi possível verificar.")
             if not info.get("update_available"):
                 self._set_job(status="atualizado", percent=100, message="Você já está na versão mais recente.")
                 return
             asset = info.get("asset")
             if not asset or not asset.get("url"):
-                self._set_job(status="erro", message="O Release não tem um pacote .zip para baixar.")
-                return
+                raise UpdateError("O Release não tem um pacote .zip para baixar.")
             if not info.get("checksums"):
-                self._set_job(status="erro", message="O Release não publica SHA256SUMS.txt; atualização recusada.")
-                return
+                raise UpdateError("O Release não publica SHA256SUMS.txt; atualização recusada.")
 
             target_version = str(info.get("latest_version") or "").strip()
             safe_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", target_version) or "unknown"
@@ -370,15 +452,14 @@ class UpdateManager:
             try:
                 sums_bytes = _request(str(info["checksums"]), accept="text/plain", limit=512 * 1024)
             except (urllib.error.URLError, OSError, UpdateError):
-                self._set_job(status="erro", message="Não consegui baixar o SHA256SUMS.txt do Release.")
-                return
+                raise UpdateError("Não consegui baixar o SHA256SUMS.txt do Release.")
             if not self._assinatura_confere(info, sums_bytes):
                 self.log("Atualização recusada: assinatura do SHA256SUMS.txt inválida ou ausente.")
-                self._set_job(status="erro", needs_restart=False,
-                              message=("Assinatura da atualização inválida ou ausente. "
-                                       "Por segurança o pacote foi descartado. "
-                                       f"Baixe o Release manualmente em https://github.com/{self.repo}/releases"))
-                return
+                raise UpdateError(
+                    "Assinatura da atualização inválida ou ausente. "
+                    "Por segurança o pacote foi descartado. "
+                    f"Baixe o Release manualmente em https://github.com/{self.repo}/releases"
+                )
 
             self._set_job(percent=45, message="Conferindo o SHA-256 do pacote…")
             brutos = sums_bytes.decode("utf-8", "replace")
@@ -389,12 +470,10 @@ class UpdateManager:
                     esperado = partes[0].lower()
                     break
             if not esperado:
-                self._set_job(status="erro", message="O pacote não está listado no SHA256SUMS.txt.")
-                return
+                raise UpdateError("O pacote não está listado no SHA256SUMS.txt.")
             if esperado != digest:
-                self._set_job(status="erro", message="SHA-256 não confere: o download foi descartado.")
                 self.log("Atualização recusada: hash diferente.")
-                return
+                raise UpdateError("SHA-256 não confere: o download foi descartado.")
 
             self._set_job(status="aplicando", percent=60, message="Preparando os arquivos…")
             staging = work / "staging"
@@ -404,20 +483,50 @@ class UpdateManager:
             if not (staging / "electron" / "package.json").is_file():
                 raise UpdateError("O pacote não parece ser do ULTRON (sem electron/package.json).")
 
-            self._validar_release_manifest(staging, target_version=target_version)
+            manifest = self._validar_release_manifest(staging, target_version=target_version)
             destino.unlink(missing_ok=True)
+
+            obsolete_files, added_files = self._calcular_diff_arquivos(staging, manifest)
+            pending_review = calcular_revisao_permissoes(
+                self.root / "permissoes.json",
+                self.root / "permissoes.defaults.json",
+                staging / "permissoes.defaults.json",
+                from_version=self.current_version,
+                to_version=target_version,
+            )
 
             backup = self._updates_root() / f"backup-{self.current_version}-{time.strftime('%Y%m%d-%H%M%S')}"
             self._set_job(percent=75, message="Preparando pacote verificado em staging…")
+            script = self._write_apply_script(
+                staging,
+                backup,
+                target_version=target_version,
+                obsolete_files=obsolete_files,
+                added_files=added_files,
+                pending_review=pending_review,
+            )
+            script_sha256 = _sha256_file(script)
+            manifest_sha256 = _sha256_file(staging / "RELEASE_MANIFEST.json")
             self._save_state(
                 last_backup=str(backup),
                 pending_version=target_version,
                 applied_manifest=self._manifest(staging),
                 pending_version_files=arquivos_preparados,
                 restart_after=False,
+                prepared_update={
+                    "version": target_version,
+                    "from_version": self.current_version,
+                    "work_dir": str(work),
+                    "staging": str(staging),
+                    "backup": str(backup),
+                    "script": str(script),
+                    "script_sha256": script_sha256,
+                    "manifest_sha256": manifest_sha256,
+                    "obsolete_files": obsolete_files,
+                    "added_files": added_files,
+                    "prepared_at": time.time(),
+                },
             )
-
-            script = self._write_apply_script(staging, backup, target_version=target_version)
             self._limpar_artefatos_antigos(manter_staging=work, manter_script=script)
             sucesso_staging = True
             self._set_job(
@@ -439,14 +548,16 @@ class UpdateManager:
                 f"({len(arquivos_preparados)} arquivo(s)); aguardando execução explícita."
             )
         except UpdateError as error:
-            self._set_job(status="erro", message=str(error))
             self.log(f"Atualização falhou: {error}")
+            self._descartar_staging(work)
+            self._set_job(status="erro", message=str(error))
         except Exception as error:  # noqa: BLE001 - nunca deixa a thread morrer em silêncio
-            self._set_job(status="erro", message=f"Falha inesperada na atualização ({type(error).__name__}).")
             self.log(f"Atualização falhou: {type(error).__name__}")
+            self._descartar_staging(work)
+            self._set_job(status="erro", message=f"Falha inesperada na atualização ({type(error).__name__}).")
         finally:
-            if not sucesso_staging and work is not None and work.exists():
-                shutil.rmtree(work, ignore_errors=True)
+            if not sucesso_staging:
+                self._descartar_staging(work)
 
     def _assinatura_confere(self, info: dict, sums_bytes: bytes) -> bool:
         """Confere SHA256SUMS.txt.sig (Ed25519) com a chave pública embutida.
@@ -777,25 +888,92 @@ class UpdateManager:
         return manifest
 
     def _pending_verify_path(self) -> Path:
+        if (self.root / ".portable").is_file():
+            return self.root / "dados" / "pending_verify.json"
+        env_data = os.environ.get("ULTRON_DATA_DIR", "").strip()
+        if env_data:
+            return Path(env_data).resolve() / "pending_verify.json"
         try:
             import config
-            return Path(getattr(config, "DIR_DADOS", self.root / "dados")) / "pending_verify.json"
+            cfg_base = getattr(config, "BASE", None)
+            if cfg_base is not None and Path(cfg_base).resolve() == self.root:
+                return Path(getattr(config, "DIR_DADOS", self._updates_root().parent)) / "pending_verify.json"
         except Exception:
-            return self.root / "dados" / "pending_verify.json"
+            pass
+        return self._updates_root().parent / "pending_verify.json"
 
-    def _write_apply_script(self, staging: Path, backup: Path, target_version: str = "") -> Path:
-        """Script PowerShell transacional que aguarda processos, faz backup, aplica runtime+app.asar e reabre."""
-        destino = self._backup_root() / f"apply-update-{int(time.time())}.ps1"
+    def _pending_permissions_review_path(self) -> Path:
+        return self._pending_verify_path().parent / "pending_permissions_review.json"
+
+    def _update_log_path(self) -> Path:
+        return self._updates_root() / "update.log"
+
+    def _calcular_diff_arquivos(self, staging: Path, new_manifest: dict) -> tuple[list[str], list[str]]:
+        files_map = new_manifest.get("files") if isinstance(new_manifest.get("files"), dict) else {}
+        new_files = {
+            k for k in files_map
+            if isinstance(k, str) and not _caminho_protegido(k) and k.lower() != "permissoes.json"
+        } | {"RELEASE_MANIFEST.json"}
+
+        old_manifest_path = self.root / "RELEASE_MANIFEST.json"
+        if old_manifest_path.is_file():
+            try:
+                old_manifest = json.loads(old_manifest_path.read_text(encoding="utf-8"))
+                old_map = old_manifest.get("files") if isinstance(old_manifest, dict) else None
+                if isinstance(old_map, dict):
+                    old_files = {
+                        k for k in old_map
+                        if isinstance(k, str) and not _caminho_protegido(k) and k.lower() != "permissoes.json"
+                    }
+                    obsolete = sorted(old_files - new_files)
+                    added = sorted(new_files - (old_files | {"RELEASE_MANIFEST.json"}))
+                    return obsolete, added
+            except (OSError, ValueError):
+                pass
+
+        added = sorted(f for f in new_files if not (self.root / Path(*Path(f).parts)).exists())
+        return [], added
+
+    def _write_apply_script(
+        self,
+        staging: Path,
+        backup: Path,
+        target_version: str = "",
+        *,
+        obsolete_files: list[str] | None = None,
+        added_files: list[str] | None = None,
+        pending_review: dict | None = None,
+        wait_iterations: int = 60,
+        wait_sleep_ms: int = 500,
+        launch_after: bool = True,
+    ) -> Path:
+        """Script PowerShell transacional que aguarda processos, gera BACKUP_MANIFEST,
+        aplica arquivos, protege permissoes.json e valida integridade em caso de rollback."""
+        destino = self._updates_root() / f"apply-update-{int(time.time())}-{secrets.token_hex(3)}.ps1"
         reabrir = self.root / "ULTRON.exe"
         verify_path = self._pending_verify_path()
         verify_path.parent.mkdir(parents=True, exist_ok=True)
+        review_path = self._pending_permissions_review_path()
+        log_path = self._update_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
         root_ps = str(self.root).replace("'", "''")
         staging_ps = str(staging).replace("'", "''")
         backup_ps = str(backup).replace("'", "''")
         reabrir_ps = str(reabrir).replace("'", "''")
         verify_ps = str(verify_path).replace("'", "''")
+        review_ps = str(review_path).replace("'", "''")
+        state_ps = str(self._state_path).replace("'", "''")
+        log_ps = str(log_path).replace("'", "''")
         from_ver = self.current_version.replace("'", "''")
         to_ver = str(target_version or "").replace("'", "''")
+
+        obs_clean = [f for f in (obsolete_files or []) if not _caminho_protegido(f) and f.lower() != "permissoes.json"]
+        add_clean = [f for f in (added_files or []) if not _caminho_protegido(f) and f.lower() != "permissoes.json"]
+        obs_json = json.dumps(obs_clean, ensure_ascii=True)
+        add_json = json.dumps(add_clean, ensure_ascii=True)
+        review_json = json.dumps(pending_review, ensure_ascii=True) if pending_review is not None else ""
+        launch_flag = "$true" if launch_after else "$false"
 
         script = f"""$ErrorActionPreference = 'Stop'
 $Root = '{root_ps}'
@@ -803,50 +981,339 @@ $Staging = '{staging_ps}'
 $Backup = '{backup_ps}'
 $Launcher = '{reabrir_ps}'
 $PendingVerify = '{verify_ps}'
+$PendingReview = '{review_ps}'
+$StateFile = '{state_ps}'
+$LogFile = '{log_ps}'
+$FromVer = '{from_ver}'
+$ToVer = '{to_ver}'
+$LaunchAfter = {launch_flag}
+$WaitIterations = {max(1, int(wait_iterations))}
+$WaitSleepMs = {max(10, int(wait_sleep_ms))}
 
-$targets = @('ULTRON', 'U.L.T.R.O.N. Desktop', 'python', 'pythonw')
-for ($i = 0; $i -lt 60; $i++) {{
-    $alive = Get-Process -ErrorAction SilentlyContinue | Where-Object {{
-        $targets -contains $_.ProcessName -and $_.Path -and $_.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)
+$ObsoleteFiles = @((@'
+{obs_json}
+'@ | ConvertFrom-Json) | Where-Object {{ $_ }})
+$AddedFiles = @((@'
+{add_json}
+'@ | ConvertFrom-Json) | Where-Object {{ $_ }})
+$PendingReviewJson = @'
+{review_json}
+'@
+
+function Write-UpdateLog([string]$Msg) {{
+    try {{
+        $dir = [System.IO.Path]::GetDirectoryName($LogFile)
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {{
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }}
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        [System.IO.File]::AppendAllText($LogFile, "$stamp | $Msg`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    }} catch {{}}
+}}
+
+function Write-AtomicText([string]$Path, [string]$Content) {{
+    $dir = [System.IO.Path]::GetDirectoryName($Path)
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {{
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
     }}
-    if (-not $alive) {{ break }}
-    Start-Sleep -Milliseconds 500
+    $tmp = "$Path.tmp.$([System.Diagnostics.Process]::GetCurrentProcess().Id)"
+    [System.IO.File]::WriteAllText($tmp, $Content, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}}
+
+function Get-FileSha256([string]$FilePath) {{
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {{
+        $stream = [System.IO.File]::OpenRead($FilePath)
+        try {{
+            $hashBytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+        }} finally {{
+            $stream.Dispose()
+        }}
+    }} finally {{
+        $sha.Dispose()
+    }}
+}}
+
+function Resolve-SafeRootChild([string]$BaseDir, [string]$RelPosix) {{
+    if ([string]::IsNullOrWhiteSpace($RelPosix)) {{ return $null }}
+    $norm = $RelPosix.Replace('\\', '/').Trim()
+    if ($norm.StartsWith('/') -or $norm.Contains(':') -or $norm.Contains('..')) {{ return $null }}
+    $parts = $norm.Split('/')
+    $first = $parts[0].ToLowerInvariant()
+    if ($first -in @('.env', '.portable', 'dados', 'logs', 'venv', '.venv', '.git', '.ultron-state.json', 'permissoes.json')) {{
+        return $null
+    }}
+    $candidate = [System.IO.Path]::GetFullPath((Join-Path $BaseDir ($norm -replace '/', '\\')))
+    $rootFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\\') + '\\'
+    if (-not $candidate.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {{
+        return $null
+    }}
+    return $candidate
+}}
+
+function Write-BackupManifest([string]$BackupDir, [string]$Ver) {{
+    $filesMap = [ordered]@{{}}
+    $baseFull = [System.IO.Path]::GetFullPath($BackupDir).TrimEnd('\\') + '\\'
+    $allFiles = Get-ChildItem -LiteralPath $BackupDir -Recurse -File -Force
+    foreach ($f in $allFiles) {{
+        $rel = $f.FullName.Substring($baseFull.Length).Replace('\\', '/')
+        if ($rel -ieq 'BACKUP_MANIFEST.json' -or $rel -ieq 'permissoes.json') {{ continue }}
+        $filesMap[$rel] = @{{ sha256 = (Get-FileSha256 $f.FullName); size = [int64]$f.Length }}
+    }}
+    $manifestObj = [ordered]@{{
+        schema = 1
+        version = $Ver
+        created_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        files = $filesMap
+    }}
+    $manifestPath = Join-Path $BackupDir 'BACKUP_MANIFEST.json'
+    Write-AtomicText $manifestPath ($manifestObj | ConvertTo-Json -Depth 6 -Compress)
+    return (Get-FileSha256 $manifestPath)
+}}
+
+function Test-RestoredIntegrity([string]$BackupDir, [string]$RootDir, $AddedList) {{
+    $manifestPath = Join-Path $BackupDir 'BACKUP_MANIFEST.json'
+    if (-not (Test-Path -LiteralPath $manifestPath)) {{
+        Write-UpdateLog 'Pos-verificacao falhou: BACKUP_MANIFEST.json ausente.'
+        return $false
+    }}
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($prop in $manifest.files.PSObject.Properties) {{
+        $rel = $prop.Name
+        if ($rel -ieq 'permissoes.json') {{ continue }}
+        $target = Join-Path $RootDir ($rel -replace '/', '\\')
+        if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {{
+            Write-UpdateLog "Pos-verificacao falhou: arquivo ausente em Root ($rel)."
+            return $false
+        }}
+        $got = Get-FileSha256 $target
+        $exp = [string]$prop.Value.sha256
+        if (-not [string]::Equals($got, $exp, [System.StringComparison]::OrdinalIgnoreCase)) {{
+            Write-UpdateLog "Pos-verificacao falhou: SHA-256 divergente em $rel."
+            return $false
+        }}
+    }}
+    foreach ($relAdd in $AddedList) {{
+        $targetAdd = Resolve-SafeRootChild $RootDir ([string]$relAdd)
+        if ($targetAdd -and (Test-Path -LiteralPath $targetAdd)) {{
+            Write-UpdateLog "Pos-verificacao falhou: arquivo novo residual nao removido ($relAdd)."
+            return $false
+        }}
+    }}
+    return $true
+}}
+
+Write-UpdateLog "Iniciando apply-update ($FromVer -> $ToVer)"
+$targets = @('ULTRON', 'U.L.T.R.O.N. Desktop', 'python', 'pythonw')
+for ($i = 0; $i -lt $WaitIterations; $i++) {{
+    $alive = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+        $targets -contains $_.ProcessName -and $_.Path -and $_.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)
+    }})
+    if ($alive.Count -eq 0) {{ break }}
+    Start-Sleep -Milliseconds $WaitSleepMs
+}}
+$stillAlive = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+    $targets -contains $_.ProcessName -and $_.Path -and $_.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase)
+}})
+if ($stillAlive.Count -gt 0) {{
+    $desc = ($stillAlive | ForEach-Object {{ "$($_.ProcessName):$($_.Id)" }}) -join ', '
+    Write-UpdateLog "Abortado antes de modificar disco; processos ativos em Root: $desc"
+    exit 2
 }}
 
 New-Item -ItemType Directory -Force -Path $Backup | Out-Null
-& robocopy $Root $Backup /E /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json | Out-Null
-if ($LASTEXITCODE -ge 8) {{ throw "Backup falhou com codigo $LASTEXITCODE" }}
+$global:LASTEXITCODE = 0
+& robocopy $Root $Backup /E /R:3 /W:2 /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json .portable | Out-Null
+if ($LASTEXITCODE -ge 8) {{
+    Write-UpdateLog "Backup falhou com codigo robocopy $LASTEXITCODE"
+    throw "Backup falhou com codigo $LASTEXITCODE"
+}}
+$BackupManifestSha = Write-BackupManifest $Backup $FromVer
+Write-UpdateLog "Backup concluido e BACKUP_MANIFEST.json gerado ($BackupManifestSha)"
 
 try {{
-    & robocopy $Staging $Root /E /IS /IT /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json | Out-Null
+    if (-not (Test-Path -LiteralPath $Staging -PathType Container)) {{
+        throw "Diretorio staging ausente: $Staging"
+    }}
+    $global:LASTEXITCODE = 0
+    & robocopy $Staging $Root /E /IS /IT /R:3 /W:2 /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json .portable permissoes.json | Out-Null
     if ($LASTEXITCODE -ge 8) {{ throw "Copia falhou com codigo $LASTEXITCODE" }}
-    $verifyPayload = @{{ from_version = '{from_ver}'; to_version = '{to_ver}'; backup = $Backup; verified = $false }} | ConvertTo-Json -Compress
-    Set-Content -Path $PendingVerify -Value $verifyPayload -Encoding UTF8
-    if (Test-Path $Launcher) {{ Start-Process -FilePath $Launcher -WorkingDirectory $Root }}
+
+    $destPerms = Join-Path $Root 'permissoes.json'
+    $stgPerms = Join-Path $Staging 'permissoes.json'
+    if ((-not (Test-Path -LiteralPath $destPerms)) -and (Test-Path -LiteralPath $stgPerms)) {{
+        Copy-Item -LiteralPath $stgPerms -Destination $destPerms -Force
+    }}
+
+    foreach ($relObs in $ObsoleteFiles) {{
+        $targetObs = Resolve-SafeRootChild $Root ([string]$relObs)
+        if ($targetObs -and (Test-Path -LiteralPath $targetObs -PathType Leaf)) {{
+            Remove-Item -LiteralPath $targetObs -Force
+        }}
+    }}
+
+    if (-not [string]::IsNullOrWhiteSpace($PendingReviewJson)) {{
+        Write-AtomicText $PendingReview $PendingReviewJson
+    }}
+
+    $verifyPayload = [ordered]@{{
+        schema = 1
+        state = 'pending'
+        from_version = $FromVer
+        to_version = $ToVer
+        backup = $Backup
+        backup_manifest_sha256 = $BackupManifestSha
+        added_files = @($AddedFiles)
+        attempts = 0
+        max_attempts = 2
+        verified = $false
+        log_path = $LogFile
+        updated_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }} | ConvertTo-Json -Depth 5 -Compress
+    Write-AtomicText $PendingVerify $verifyPayload
+
+    try {{
+        $stObj = @{{}}
+        if (Test-Path -LiteralPath $StateFile) {{
+            $parsed = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($parsed) {{
+                foreach ($p in $parsed.PSObject.Properties) {{ $stObj[$p.Name] = $p.Value }}
+            }}
+        }}
+        $stObj['last_backup'] = $Backup
+        $stObj['last_backup_manifest_sha256'] = $BackupManifestSha
+        $stObj['last_applied_version'] = $ToVer
+        $stObj['last_added_files'] = @($AddedFiles)
+        $stObj['prepared_update'] = $null
+        Write-AtomicText $StateFile ($stObj | ConvertTo-Json -Depth 6)
+    }} catch {{
+        Write-UpdateLog "Aviso ao atualizar state file: $_"
+    }}
+
+    Write-UpdateLog "Aplicacao concluida com sucesso ($ToVer)."
+    if ($LaunchAfter -and (Test-Path -LiteralPath $Launcher)) {{ Start-Process -FilePath $Launcher -WorkingDirectory $Root }}
     exit 0
 }} catch {{
-    & robocopy $Backup $Root /E /IS /IT /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json | Out-Null
-    if (Test-Path $Launcher) {{ Start-Process -FilePath $Launcher -WorkingDirectory $Root }}
-    exit 1
+    $applyErr = "$_"
+    Write-UpdateLog "Falha na aplicacao ($applyErr); iniciando rollback verificado."
+    $rbStart = [ordered]@{{
+        schema = 1
+        state = 'rolling_back'
+        from_version = $FromVer
+        to_version = $ToVer
+        backup = $Backup
+        backup_manifest_sha256 = $BackupManifestSha
+        added_files = @($AddedFiles)
+        verified = $false
+        log_path = $LogFile
+        error = $applyErr
+        updated_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }} | ConvertTo-Json -Depth 5 -Compress
+    Write-AtomicText $PendingVerify $rbStart
+
+    $global:LASTEXITCODE = 0
+    & robocopy $Backup $Root /E /IS /IT /R:3 /W:2 /NFL /NDL /NJH /NJS /NP /XD venv .venv node_modules __pycache__ dados logs .git build /XF *.log .env .ultron-state.json .portable permissoes.json BACKUP_MANIFEST.json | Out-Null
+    $rc = $LASTEXITCODE
+
+    foreach ($relAdd in $AddedFiles) {{
+        $targetAdd = Resolve-SafeRootChild $Root ([string]$relAdd)
+        if ($targetAdd -and (Test-Path -LiteralPath $targetAdd -PathType Leaf)) {{
+            Remove-Item -LiteralPath $targetAdd -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+
+    $verifiedRestore = ($rc -lt 8) -and (Test-RestoredIntegrity $Backup $Root $AddedFiles)
+    if ($verifiedRestore) {{
+        $rbOk = [ordered]@{{
+            schema = 1
+            state = 'rolled_back'
+            from_version = $FromVer
+            to_version = $ToVer
+            backup = $Backup
+            backup_manifest_sha256 = $BackupManifestSha
+            verified = $true
+            log_path = $LogFile
+            updated_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        }} | ConvertTo-Json -Depth 5 -Compress
+        Write-AtomicText $PendingVerify $rbOk
+        Write-UpdateLog "Rollback pos-falha concluido e verificado."
+        if ($LaunchAfter -and (Test-Path -LiteralPath $Launcher)) {{ Start-Process -FilePath $Launcher -WorkingDirectory $Root }}
+        exit 1
+    }}
+
+    $rbFail = [ordered]@{{
+        schema = 1
+        state = 'rollback_failed'
+        from_version = $FromVer
+        to_version = $ToVer
+        backup = $Backup
+        backup_manifest_sha256 = $BackupManifestSha
+        robocopy_exit_code = $rc
+        verified = $false
+        log_path = $LogFile
+        error = 'Restauracao pos-falha falhou na verificacao de integridade'
+        updated_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }} | ConvertTo-Json -Depth 5 -Compress
+    Write-AtomicText $PendingVerify $rbFail
+    Write-UpdateLog "ROLLBACK FALHOU (rc=$rc). Backup preservado em $Backup."
+    exit 3
 }}
 """
-        destino.write_text(script, encoding="utf-8", newline="\r\n")
+        destino.write_text(script, encoding="utf-8-sig", newline="\r\n")
         return destino
 
     def launch_apply(self) -> bool:
-        """Inicia o script PowerShell transacional de atualização após o encerramento."""
-        job = self._job or {}
-        script = job.get("script")
-        if not script or not Path(script).is_file():
+        """Revalida confinamento, hashes anti-TOCTOU e inicia o PowerShell desacoplado."""
+        prepared = self._state().get("prepared_update")
+        if not isinstance(prepared, dict):
             return False
+        script_raw = str(prepared.get("script") or "").strip()
+        staging_raw = str(prepared.get("staging") or "").strip()
+        target_version = str(prepared.get("version") or "").strip()
+        expected_script_sha = str(prepared.get("script_sha256") or "").strip().lower()
+        expected_manifest_sha = str(prepared.get("manifest_sha256") or "").strip().lower()
+        if not script_raw or not staging_raw or not _SHA256_HEX_RE.fullmatch(expected_script_sha) or not _SHA256_HEX_RE.fullmatch(expected_manifest_sha):
+            return False
+
+        script_path = Path(script_raw)
+        staging_path = Path(staging_raw)
+        updates_resolved = self._updates_root().resolve()
         try:
-            if str(script).lower().endswith(".ps1"):
-                subprocess.Popen(
-                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-                    cwd=str(self.root),
-                )
-            else:
-                subprocess.Popen(["cmd", "/c", "start", "", "cmd", "/c", str(script)], cwd=str(self.root))
+            if not script_path.is_file() or script_path.is_symlink() or script_path.suffix.lower() != ".ps1":
+                return False
+            if not staging_path.is_dir() or staging_path.is_symlink():
+                return False
+            if not script_path.resolve().is_relative_to(updates_resolved) or not staging_path.resolve().is_relative_to(updates_resolved):
+                self.log("Atualização recusada: staging ou script fora da área confinada.")
+                return False
+            if not hmac.compare_digest(_sha256_file(script_path), expected_script_sha):
+                self.log("Atualização recusada: script alterado após o preparo (TOCTOU).")
+                return False
+            manifest_path = staging_path / "RELEASE_MANIFEST.json"
+            if not manifest_path.is_file() or manifest_path.is_symlink():
+                return False
+            if not hmac.compare_digest(_sha256_file(manifest_path), expected_manifest_sha):
+                self.log("Atualização recusada: manifesto alterado após o preparo (TOCTOU).")
+                return False
+            self._validar_release_manifest(staging_path, target_version=target_version or None)
+        except (OSError, UpdateError) as err:
+            self.log(f"Atualização recusada na revalidação pré-execução: {err}")
+            return False
+
+        try:
+            flags = (
+                0x00000008  # DETACHED_PROCESS
+                | 0x00000200  # CREATE_NEW_PROCESS_GROUP
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            ) if os.name == "nt" else 0
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+                cwd=str(self.root),
+                close_fds=True,
+                creationflags=flags,
+            )
             return True
         except OSError:
             return False

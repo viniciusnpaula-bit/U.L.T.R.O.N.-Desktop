@@ -15,6 +15,7 @@ from pathlib import Path
 import threading
 import time
 from typing import Any
+import uuid
 import winreg
 
 import psutil
@@ -570,13 +571,48 @@ def _detectar_modo_leitura() -> bool:
     return False
 
 
+def _obter_plano_energia_nativo() -> str | None:
+    """Consulta o GUID do plano de energia ativo via powrprof.dll sem criar subprocessos."""
+    if os.name != "nt":
+        return None
+    guid_ptr = ctypes.c_void_p()
+    try:
+        powrprof = ctypes.windll.powrprof
+        powrprof.PowerGetActiveScheme.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        powrprof.PowerGetActiveScheme.restype = ctypes.c_uint32
+        rc = powrprof.PowerGetActiveScheme(None, ctypes.byref(guid_ptr))
+        if rc == 0 and guid_ptr.value:
+            return str(uuid.UUID(bytes_le=ctypes.string_at(guid_ptr.value, 16)))
+    except Exception as e:
+        _log.debug("Erro ao consultar plano ativo nativo: %s", e)
+    finally:
+        if guid_ptr.value:
+            try:
+                ctypes.windll.kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+                ctypes.windll.kernel32.LocalFree.restype = ctypes.c_void_p
+                ctypes.windll.kernel32.LocalFree(guid_ptr)
+            except Exception:
+                pass
+    return None
+
+
 def _obter_plano_energia_ativo() -> str:
-    """Consulta o GUID do plano de energia ativo pelo powercfg ou powrprof."""
+    """Consulta o GUID do plano de energia ativo via API nativa ou fallback powercfg."""
     if os.name != "nt":
         return GUID_EQUILIBRADO
+    nativo = _obter_plano_energia_nativo()
+    if nativo:
+        return nativo
     try:
         import subprocess
-        res = subprocess.run(["powercfg", "/getactivescheme"], capture_output=True, text=True, timeout=5)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powercfg", "/getactivescheme"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=flags,
+        )
         out = res.stdout or ""
         # Formato: "GUID do Esquema de Energia: 381b4222-f694-41f0-9685-ff5bb260df2e  (Equilibrado)"
         partes = out.split(":")
@@ -595,7 +631,13 @@ def _aplicar_plano_energia(guid: str) -> bool:
         return False
     try:
         import subprocess
-        res = subprocess.run(["powercfg", "/setactive", guid], capture_output=True, timeout=5)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powercfg", "/setactive", guid],
+            capture_output=True,
+            timeout=5,
+            creationflags=flags,
+        )
         return res.returncode == 0
     except Exception as e:
         _log.warning("Falha ao definir plano de energia %s: %s", guid, e)
@@ -775,32 +817,14 @@ def otimizar_cpu_foco(em_reuniao_ou_jogo: bool | None = None, aplicar: bool = Tr
 # Item 15: Proteção térmica (Monitorar CPU/GPU e aliviar cargas)
 # =====================================================================
 def _obter_temperatura_cpu() -> float | None:
-    """Lê a temperatura da CPU via WMI (MSAcpi_ThermalZoneTemperature) ou psutil."""
-    if os.name == "nt":
-        try:
-            import subprocess
-            comando = "Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CurrentTemperature"
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", comando],
-                capture_output=True, text=True, timeout=5, creationflags=0x08000000
-            )
-            out = (res.stdout or "").strip()
-            if out:
-                linhas = [l.strip() for l in out.splitlines() if l.strip().isdigit()]
-                if linhas:
-                    # Kelvin * 10 -> Celsius = (K*10 - 2732) / 10
-                    k_dec = float(linhas[0])
-                    celsius = (k_dec - 2732.0) / 10.0
-                    if 15.0 <= celsius <= 115.0:
-                        return round(celsius, 1)
-        except Exception:
-            pass
-
-    # Fallback psutil se disponível
+    """Lê a temperatura da CPU in-process via psutil sem abrir powershell.exe."""
     try:
-        temps = psutil.sensors_temperatures()
+        fn = getattr(psutil, "sensors_temperatures", None)
+        if not callable(fn):
+            return None
+        temps = fn()
         if temps:
-            for nome, entradas in temps.items():
+            for _nome, entradas in temps.items():
                 for entry in entradas:
                     if entry.current and 15.0 <= entry.current <= 115.0:
                         return round(float(entry.current), 1)

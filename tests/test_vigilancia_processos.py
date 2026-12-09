@@ -67,3 +67,22 @@ def test_loop_processos_nao_le_config_quando_sessao_bloqueada():
         watcher._loop()
         mock_cfg.assert_not_called()
         mock_wait.assert_called_once_with(timeout=5.0)
+
+
+def test_rotinas_termica_e_energia_nao_abrem_powershell_nem_powercfg():
+    import os
+    watcher = vigilancia_processos.VigilanciaProcessos()
+    cfg = {
+        "protecao_termica_ativo": True,
+        "protecao_termica_limite_celsius": 82,
+        "plano_energia_ativo": True,
+    }
+    with patch("sessao.esta_desbloqueada", return_value=True), \
+         patch("subprocess.run", side_effect=AssertionError("Não deve abrir subprocess.run em background")), \
+         patch("subprocess.Popen", side_effect=AssertionError("Não deve abrir subprocess.Popen em background")):
+        watcher._executar_rotina_termica(cfg)
+        watcher._executar_rotina_energia(cfg)
+        if os.name == "nt":
+            import processos_ops
+            guid = processos_ops._obter_plano_energia_ativo()
+            assert isinstance(guid, str) and len(guid) >= 32
