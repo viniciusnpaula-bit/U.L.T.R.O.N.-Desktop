@@ -72,8 +72,8 @@ jobs:
           $oldPath = $env:PATH
           try {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-            & "$tmpPort\ULTRON.exe" --doctor
-            if ($LASTEXITCODE -ne 0) { throw "Portable --doctor falhou ($LASTEXITCODE)" }
+            $proc = Start-Process -FilePath (Join-Path $tmpPort "ULTRON.exe") -ArgumentList "--doctor" -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -ne 0) { throw "Portable --doctor falhou ($($proc.ExitCode))" }
           } finally {
             $env:PATH = $oldPath
           }
@@ -83,8 +83,8 @@ jobs:
           Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/NORESTART","/DIR=$instDir" -Wait
           try {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-            & "$instDir\ULTRON.exe" --doctor
-            if ($LASTEXITCODE -ne 0) { throw "Installed --doctor falhou ($LASTEXITCODE)" }
+            $proc = Start-Process -FilePath (Join-Path $instDir "ULTRON.exe") -ArgumentList "--doctor" -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -ne 0) { throw "Installed --doctor falhou ($($proc.ExitCode))" }
           } finally {
             $env:PATH = $oldPath
           }
