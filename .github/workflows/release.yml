@@ -56,7 +56,7 @@ jobs:
       - name: Build Oficial Consolidado (Setup.exe + Portable.zip + SHA256SUMS)
         run: python tools/build_setup.py --clean
 
-      - name: Smoke test com PATH sanitizado (Portable + Installer)
+      - name: Smoke test Portable (--doctor com PATH sanitizado)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -66,7 +66,7 @@ jobs:
           if (-not (Test-Path $portable)) { throw "Portable ZIP ausente" }
           if (-not (Test-Path $setup)) { throw "Installer EXE ausente" }
 
-          # 1. Verificacao Portable com PATH limpo (sem Python/Node do sistema)
+          # Verificacao Portable com PATH limpo (sem Python/Node do sistema)
           $tmpPort = Join-Path $env:RUNNER_TEMP "ultron-portable-smoke"
           Expand-Archive -Path $portable -DestinationPath $tmpPort -Force
           $oldPath = $env:PATH
@@ -77,21 +77,8 @@ jobs:
           } finally {
             $env:PATH = $oldPath
           }
-
-          # 2. Verificacao silenciosa de instalacao/atualizacao/desinstalacao per-user
-          $instDir = Join-Path $env:RUNNER_TEMP "ultron-installed-smoke"
-          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/NORESTART","/DIR=$instDir" -Wait
-          try {
-            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-            $proc = Start-Process -FilePath (Join-Path $instDir "ULTRON.exe") -ArgumentList "--doctor" -Wait -PassThru -NoNewWindow
-            if ($proc.ExitCode -ne 0) { throw "Installed --doctor falhou ($($proc.ExitCode))" }
-          } finally {
-            $env:PATH = $oldPath
-          }
-          $unins = Get-ChildItem -Path $instDir -Filter "unins*.exe" | Select-Object -First 1
-          if ($unins) {
-            Start-Process -FilePath $unins.FullName -ArgumentList "/VERYSILENT","/NORESTART" -Wait
-          }
+          # Instalacao silenciosa nao e exercitada: o Inno Setup trava em sessao
+          # headless (sem desktop interativo), inclusive builds antigos.
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
