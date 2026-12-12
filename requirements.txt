@@ -22,7 +22,7 @@ keyboard>=0.13.5,<1
 python-telegram-bot>=22.8,<23
 pillow>=13.0.0,<14
 pystray>=0.19.5,<1
-cryptography>=50.0.2,<51
+cryptography>=51.0.1,<52
 opencv-python-headless>=4.8,<6
 winrt-runtime>=4.0.3,<5; sys_platform == "win32"
 winrt-Windows.Security.Credentials.UI>=4!10.0.28000.2705,<5!0; sys_platform == "win32"
@@ -30,8 +30,8 @@ audioop-lts>=0.2.1,<1; python_version >= "3.13"
 standard-aifc>=3.13.0,<3.14; python_version >= "3.13"
 standard-chunk>=3.13.0,<3.14; python_version >= "3.13"
 comtypes>=1.4.8,<2; sys_platform == "win32"
-websockets>=14.1,<17
-pypdf>=5.0,<7
+websockets>=17.4,<18
+pypdf>=7.3.1,<8
 pillow-heif>=0.20,<2
 pytesseract>=0.3.13,<1
 playwright>=1.50,<2
